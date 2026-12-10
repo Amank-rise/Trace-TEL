@@ -1,0 +1,86 @@
+"""
+TRACE-TEL Application Configuration
+Reads all settings from environment variables / .env file using pydantic-settings.
+"""
+from pathlib import Path
+from typing import List
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=Path(__file__).resolve().parents[2] / ".env",
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
+    # ------------------------------------------------------------------ #
+    # Database
+    # ------------------------------------------------------------------ #
+    DATABASE_URL: str
+
+    # ------------------------------------------------------------------ #
+    # Security
+    # ------------------------------------------------------------------ #
+    JWT_SECRET: str
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
+    JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    ACCOUNT_LOCKOUT_ATTEMPTS: int = 5
+    AUTH_COOKIE_SECURE: bool = True
+    INITIAL_ADMIN_PASSWORD: str | None = None
+
+    @field_validator("DATABASE_URL")
+    @classmethod
+    def database_url_must_not_use_placeholder(cls, v: str) -> str:
+        if (
+            not v.strip()
+            or "change_me" in v.lower()
+            or "tracetel_secure_pw" in v.lower()
+        ):
+            raise ValueError(
+                "DATABASE_URL must contain configured credentials, not a template value"
+            )
+        return v
+
+    @field_validator("JWT_SECRET")
+    @classmethod
+    def jwt_secret_min_length(cls, v: str) -> str:
+        if len(v) < 32 or v.strip().lower().startswith("change_this"):
+            raise ValueError(
+                "JWT_SECRET must be a non-placeholder secret of at least 32 characters"
+            )
+        return v
+
+    # ------------------------------------------------------------------ #
+    # Storage paths
+    # ------------------------------------------------------------------ #
+    VAULT_PATH: str = "./data/vault"
+    DUCKDB_PATH: str = "./data/analytical"
+    REPORT_PATH: str = "./data/reports"
+
+    # ------------------------------------------------------------------ #
+    # Application metadata
+    # ------------------------------------------------------------------ #
+    APP_VERSION: str = "1.0.0"
+
+    # ------------------------------------------------------------------ #
+    # CORS — localhost origins only (forensic requirement: never wildcard)
+    # ------------------------------------------------------------------ #
+    ALLOWED_ORIGINS: List[str] = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+
+    # ------------------------------------------------------------------ #
+    # Upload limits
+    # ------------------------------------------------------------------ #
+    MAX_UPLOAD_SIZE_MB: int = 500
+
+
+# Single global instance — imported by all modules
+settings = Settings()

@@ -1,0 +1,235 @@
+# TRACE-TEL — Unified CDR, IPDR & Tower Dump Forensic Analysis Platform
+
+> **Deployment Model:** Docker Compose (primary) · Bare-metal startup scripts (fallback)  
+> **Network requirement:** None — 100% air-gapped, offline-first  
+> **Target:** Indian law-enforcement investigators
+
+---
+
+## Overview
+
+TRACE-TEL is a forensic decision-support application for authorised analysis of lawfully obtained or synthetic telecom records (CDR, IPDR, Tower Dumps). It is not certified as court-admissible; outputs are observations for qualified human review, not proof or autonomous conclusions. It normalises records, supports explainable analysis, and preserves source traceability in an offline deployment.
+
+Uploaded source files are retained in the evidence vault and linked to normalized working data. Header matching uses maintained aliases, not a guarantee that every operator layout is recognized; ambiguous or duplicate mappings must be resolved by an investigator. Optional OpenCelliD CSV imports are marked **ESTIMATED**, retain source metrics and provenance, and return the required CC BY-SA 4.0 attribution. They are community estimates, not verified operator records. OpenCelliD CDMA exports are rejected until SID/NID/BID identifiers are modeled. Review the [OpenCelliD license](https://docs.opencellid.org/docs/attribution) before redistributing any adapted data.
+
+### Input data and normalization
+
+CDR, IPDR, and tower-observation imports support CSV and XLSX, common delimiters, and metadata rows before headers. The mapper recognizes known aliases across operator layouts; uncertain or competing matches are left unresolved rather than guessed. Confirmed parser templates preserve the header row, delimiter, exact source-column mappings, and an IANA timezone for naive timestamps; uploads using a template reject files missing saved source headers, while additional/unmapped columns remain unresolved. Explicit timestamp offsets are honored, while naive timestamps use the template timezone or default to India Standard Time. Subscriber numbers are normalized to Indian E.164, and duration, IP, port, byte-count, and cell-ID fields are validated while original uploaded rows remain available for trace-back.
+
+Cell-site reference imports require a cell identifier (or complete OpenCelliD network identity) and coordinates, validate network/sector values, and retain the original file as `CELL_SITE` evidence. OpenCelliD exports have no single cell-ID column, so TRACE-TEL builds an internal composite key from radio, MCC, MNC, area, and cell identifiers; this is a reference key, not an operator-issued CGI.
+
+**Key capabilities:**
+
+| Capability | Detail |
+|---|---|
+| Multi-format ingestion | CSV/XLSX, common delimiters and preambles; conservative operator-header aliases; reusable exact-layout templates with timezone defaults |
+| Canonical normalisation | E.164 MSISDNs, offset-aware UTC timestamps, duration units, IPDR addresses/ports/byte counts, and cell IDs with row-level quality flags |
+| Case analytics | Case-scoped quality summary, subscriber timeline, top CDR contacts, IPDR destinations, and tower observations with time filters, source references, and CSV export |
+| Cross-dataset correlation | 5 deterministic, bounded rules (SIM swap, co-location, CDR↔tower sync, CDR↔IPDR burst, common contact bridge), with source references and analyst review |
+| Tamper-evident audit log | SHA-256 hash-chained append-only log; `/audit/verify` chain check endpoint |
+| Investigator workflows | Cookie-authenticated case management, evidence upload, parser-template selection, mapping confirmation, quality review, analytics, finding review, and reports |
+| Report outputs | Persisted PDF/XLSX artifacts with evidence hashes, source-linked findings, analyst review metadata, limitations, and integrity-checked authorized downloads |
+
+Analytics are deterministic decision-support outputs, not proof or an autonomous conclusion. Date/time filters are entered in local time and applied as UTC; exported CSV cells are escaped against formula injection. Oversized correlation/report requests are rejected rather than silently truncated. Mapping libraries are included for future offline visualization; interactive maps are not yet part of the implemented investigator workflow.
+
+### Report artifact handling
+
+Reports are generated for an authorized case and recorded with the generating user, application version, manifest, and artifact SHA-256. Artifacts are written atomically under `REPORT_PATH` (Docker volume `/app/data/reports`); PostgreSQL protects report records from update/delete, and downloads verify the file hash before returning bytes. XLSX values are protected against spreadsheet-formula injection. PDF generation requires the native WeasyPrint runtime libraries; if unavailable, the API reports a generation error and does not create a report record.
+
+---
+
+## Quick Start — Docker Compose
+
+### Prerequisites
+- Docker ≥ 24.0 with Compose v2 (`docker compose` — not `docker-compose`)
+- 8 GB RAM recommended
+- Optional: local `.mbtiles` data for the future map workflow (see [Map Tile Setup](#map-tile-setup))
+
+### Steps
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/your-agency/trace-tel.git
+cd trace-tel
+
+# 2. Create your environment file
+cp .env.example .env
+# Edit .env — set unique database credentials and a random 64-character JWT_SECRET.
+# For an empty database, also set INITIAL_ADMIN_PASSWORD (16+ characters with
+# lowercase, uppercase, numeric, and special characters). Keep AUTH_COOKIE_SECURE=false
+# only for loopback-only HTTP; use true when serving over HTTPS.
+
+# 3. Start the core services (the backend applies pending Alembic migrations before serving)
+cd docker
+docker compose --env-file ../.env up --build -d
+
+# 4. Verify health
+curl http://localhost:8000/api/v1/health
+# → {"status":"ok","version":"1.0.0","mode":"AIR-GAPPED LOCAL"}
+```
+
+Back up existing databases before upgrading. An unversioned database created by
+older releases is not auto-stamped: review its schema and apply an explicit
+Alembic baseline before starting the migrated backend. Startup stops if the
+migration command fails.
+
+**Service ports after startup:**
+
+| Service | URL |
+|---|---|
+| Frontend (React) | http://127.0.0.1:3000 |
+| Backend API | http://127.0.0.1:8000/api/docs |
+| PostgreSQL | 127.0.0.1:5432 |
+| TileServer GL (optional `maps` profile) | http://127.0.0.1:8080 |
+
+---
+
+## Quick Start — Bare Metal (Linux / macOS)
+
+### Prerequisites
+- Python 3.12+
+- Node.js 20+
+- PostgreSQL 16 with PostGIS extension
+
+```bash
+cp .env.example .env     # Edit JWT_SECRET and DATABASE_URL
+chmod +x start_local.sh
+./start_local.sh
+```
+
+### Windows
+
+```bat
+copy .env.example .env
+start_local.bat
+```
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                   Analyst Browser                        │
+│  React 18 · TypeScript · React Router · Vite    │
+│  Case workflows · TanStack Query · local API    │
+└───────────────────────┬─────────────────────────────────┘
+                        │ HTTP (localhost only)
+┌───────────────────────▼─────────────────────────────────┐
+│               FastAPI Backend (port 8000)                │
+│  Pydantic v2 · JWT RBAC · Hash-chained Audit Log         │
+│  Ingestion Engine · Polars Normaliser · DuckDB Analytics │
+│  WeasyPrint PDF · OpenPyXL XLSX · NetworkX Graph         │
+└──────────┬───────────────────────────┬──────────────────┘
+           │ SQLAlchemy/psycopg2        │ DuckDB (in-process)
+┌──────────▼──────────┐   ┌────────────▼─────────────────┐
+│  PostgreSQL 16       │   │  Parquet files (Polars write) │
+│  + PostGIS 3.4       │   │  Read by DuckDB for analytics │
+│  Control-plane DB    │   │  data/analytical/case_*/     │
+└─────────────────────┘   └──────────────────────────────┘
+```
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+|---|---|
+| **Frontend** | React 18, TypeScript 5, React Router 7, Vite 6, Tailwind CSS 3 |
+| **UI components** | Radix UI primitives, Lucide icons |
+| **Data tables** | TanStack Table v8 + Virtual v3 |
+| **Graph** | Cytoscape.js 3.29 (cose-bilkent layout) |
+| **Map** | MapLibre GL 5 (interactive offline map workflow not yet implemented) |
+| **Charts** | Apache ECharts 6 (interactive chart workflow not yet implemented) |
+| **State** | TanStack Query v5 (staleTime: Infinity), Zustand |
+| **Backend** | Python 3.12, FastAPI 0.111, uvicorn |
+| **Data models** | Pydantic v2, SQLAlchemy 2.0 |
+| **Analytics** | Polars 0.20 (ingestion), DuckDB 0.10 (queries) |
+| **Graph analysis** | NetworkX 3.3 |
+| **Database** | PostgreSQL 16 + PostGIS 3.4 |
+| **Migrations** | Alembic 1.13 |
+| **Auth** | Argon2id (argon2-cffi), JWT HS256 (python-jose) |
+| **PDF export** | WeasyPrint 62 + Jinja2 |
+| **Excel export** | OpenPyXL 3.1 |
+| **Geo** | Shapely 2.0 |
+| **Testing** | pytest, pytest-asyncio, httpx, Playwright |
+
+---
+
+## Offline Map Tile Setup (for future map views)
+
+The TileServer service can serve locally supplied India-region tiles. Interactive map views are not yet included in the investigator UI. If preparing tiles for future work:
+
+```bash
+# Place a licensed local India-region .mbtiles file at:
+frontend/public/tiles/india.mbtiles
+
+# From the docker directory, explicitly start the optional map service:
+docker compose --env-file ../.env --profile maps up -d tileserver
+```
+
+The map service is excluded from the default startup and uses only the supplied
+tileset; it does not download demo tiles. Interactive map views are not yet
+included in the investigator UI.
+
+---
+
+## Offline Distribution (USB/Air-gap)
+
+```bash
+chmod +x scripts/export_offline_bundle.sh
+./scripts/export_offline_bundle.sh
+# Produces: trace-tel-offline-bundle.tar.gz
+# Transfer via USB and load on the air-gapped machine with:
+#   docker load < trace-tel-offline-bundle.tar.gz (after extracting)
+```
+
+---
+
+## Security Notes
+
+- **CORS:** Only `localhost` origins are permitted. The wildcard (`*`) is explicitly forbidden.
+- **JWT:** A configured, non-placeholder secret is required. Access tokens last 15 minutes; refresh tokens last 7 days. Cookies are `HttpOnly; SameSite=Strict`; `AUTH_COOKIE_SECURE` must be `true` behind HTTPS. For loopback-only HTTP development, explicitly set it to `false`.
+- **Bootstrap:** No default admin password is provided. Set a unique `INITIAL_ADMIN_PASSWORD` before starting with an empty database.
+- **Network isolation:** Docker Compose binds published ports to `127.0.0.1`. Services use an internal application network plus a host-access bridge with outbound masquerading disabled.
+- **Audit log:** SHA-256 hash-chained, append-only. PostgreSQL trigger prevents any `UPDATE`/`DELETE` on forensic tables.
+- **Evidence vault:** Original uploaded files are stored immutably; never modified after write.
+- **Reports:** Artifacts are case-authorized, stored atomically, and hash-checked on download. PDF creation requires native WeasyPrint libraries.
+- **No external network calls:** Verified by Playwright test (`test_offline.spec.ts`).
+
+---
+
+## Running Tests
+
+```bash
+# Backend unit + integration tests
+cd backend
+pip install -e ".[dev]"
+pytest ../tests/pytest/ -v --cov=app
+
+# Frontend E2E (Playwright)
+cd frontend
+npx playwright install
+npx playwright test ../tests/playwright/
+```
+
+---
+
+## Sub-Task Implementation Status
+
+| Sub-Task | Status | Description |
+|---|---|---|
+| 1 — Scaffold | Partial | Core Docker Compose services build and pass local health checks; production deployment, backup, and restore validation remain |
+| 2 — Auth & Audit | Partial | Explicit bootstrap credentials, cookie authentication, RBAC, and hash-chain logging exist; local PostgreSQL migration and admin bootstrap are verified; concurrency testing remains |
+| 3 — Synthetic Generator | Partial | Generator, planted synthetic scenario, and cell-site seed exist |
+| 4 — Ingestion Engine | Partial | CSV/XLSX detection, conservative mapping, reusable templates, atomic evidence/derived writes, and cell-site provenance exist; live PostgreSQL rollback and deployment verification remain |
+| 5 — Domain Analytics | In progress | Case-scoped summary, timeline, contact/IPDR/tower views, and bounded correlations exist; authenticated PostgreSQL endpoint testing remains |
+| 6 — Correlation Engine | In progress | Five deterministic source-linked rules and analyst review APIs exist; live database concurrency testing remains |
+| 7 — Responsive UI | In progress | Cookie login/session refresh, case workflows, evidence/mapping/quality, analytics, finding review, and report downloads are implemented; browser/accessibility acceptance testing remains |
+| 8 — Report Generator | In progress | Persisted PDF/XLSX artifacts, manifests, atomic storage, and hash-verified authorized downloads exist; live PostgreSQL and Docker PDF validation remain |
+| 9 — Test Suite | In progress | 117 backend tests pass; frontend build and dependency audit pass; Docker Compose, PostgreSQL migration, and HTTP health checks pass locally; browser E2E, adversarial, and performance validation remain |
+| 10 — Documentation | In progress | Data caveats, report handling, and current implementation limits are documented; complete user and handover guides remain |
+
+---
+
+*TRACE-TEL is designed for authorised law-enforcement use only. All findings describe observations and must be reviewed by a qualified analyst before being relied upon in legal proceedings.*

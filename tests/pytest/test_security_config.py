@@ -1,0 +1,46 @@
+"""Tests for fail-closed security configuration."""
+from __future__ import annotations
+
+import os
+
+import pytest
+from pydantic import ValidationError
+
+os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+os.environ.setdefault(
+    "JWT_SECRET",
+    "test_secret_that_is_long_enough_for_validation_at_least_32_chars",
+)
+
+from app.config import Settings
+
+
+def _settings(**overrides: str | bool) -> Settings:
+    values: dict[str, str | bool] = {
+        "DATABASE_URL": "sqlite+aiosqlite:///:memory:",
+        "JWT_SECRET": "this-is-a-valid-test-secret-with-at-least-32-characters",
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)
+
+
+def test_settings_reject_database_template_credentials() -> None:
+    with pytest.raises(ValidationError, match="DATABASE_URL"):
+        _settings(DATABASE_URL="postgresql://user:CHANGE_ME@localhost/db")
+
+
+def test_settings_reject_placeholder_jwt_secret() -> None:
+    with pytest.raises(ValidationError, match="JWT_SECRET"):
+        _settings(JWT_SECRET="CHANGE_THIS_TO_A_RANDOM_SECRET_THAT_IS_LONG_ENOUGH")
+
+
+def test_cookie_security_defaults_to_secure() -> None:
+    assert _settings().AUTH_COOKIE_SECURE is True
+
+
+def test_initial_admin_password_has_no_default() -> None:
+    assert _settings().INITIAL_ADMIN_PASSWORD is None
+
+
+def test_loopback_development_must_explicitly_disable_secure_cookie() -> None:
+    assert _settings(AUTH_COOKIE_SECURE=False).AUTH_COOKIE_SECURE is False

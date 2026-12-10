@@ -1,0 +1,76 @@
+# ============================================================================
+# TRACE-TEL Backend — Multi-stage Docker Build
+# Stage 1: Install Python dependencies in a clean build environment
+# Stage 2: Minimal runtime image running uvicorn
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# Stage 1 — dependency builder
+# ---------------------------------------------------------------------------
+FROM python:3.12-slim AS builder
+
+WORKDIR /build
+
+# System packages needed to compile some Python wheels (e.g. psycopg2-binary,
+# weasyprint's cairo/pango bindings)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libpq-dev \
+    libcairo2-dev \
+    libpango1.0-dev \
+    libgdk-pixbuf-2.0-dev \
+    libffi-dev \
+    pkg-config \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy the backend package so setuptools can discover it while installing.
+COPY backend/pyproject.toml ./backend/pyproject.toml
+COPY backend/app/ ./backend/app/
+
+# Install all project dependencies into an isolated prefix
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
+    && pip install --no-cache-dir ./backend
+
+# ---------------------------------------------------------------------------
+# Stage 2 — runtime image
+# ---------------------------------------------------------------------------
+FROM python:3.12-slim AS runtime
+
+# Runtime system libraries required by WeasyPrint (Cairo, Pango, GDK-PixBuf)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libcairo2 \
+    libpango-1.0-0 \
+    libpangocairo-1.0-0 \
+    libgdk-pixbuf-2.0-0 \
+    libffi8 \
+    libglib2.0-0 \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy installed Python packages from builder stage
+COPY --from=builder /usr/local/lib/python3.12 /usr/local/lib/python3.12
+COPY --from=builder /usr/local/bin /usr/local/bin
+
+# Copy application source and Alembic migrations/configuration.
+COPY backend/app/ ./app/
+COPY backend/alembic.ini ./backend/alembic.ini
+COPY migrations/ ./migrations/
+
+# Create data directories expected by the application
+RUN mkdir -p /app/data/vault /app/data/analytical /app/data/reports
+
+# Non-root user for security
+RUN useradd --create-home --shell /bin/bash tracetel \
+    && chown -R tracetel:tracetel /app
+USER tracetel
+
+EXPOSE 8000
+
+# Health check used by Docker Compose depends_on
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=5 \
+    CMD curl -f http://localhost:8000/api/v1/health || exit 1
+
+CMD ["/bin/sh", "-c", "python -m alembic -c /app/backend/alembic.ini upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1"]

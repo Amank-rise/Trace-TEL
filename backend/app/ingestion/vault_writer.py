@@ -1,0 +1,171 @@
+"""
+Immutable evidence vault writer.
+
+Writes raw file bytes to the forensic vault and creates the EvidenceFile
+database record.  After the initial write the file is NEVER overwritten —
+the PostgreSQL trigger enforces this at the DB level and the writer enforces
+it at the filesystem level by checking for pre-existing vault paths.
+
+Chain-of-custody guarantee:
+  1. SHA-256 is computed before writing (from the validated upload bytes).
+  2. After writing, the file on disk is re-read and its SHA-256 is re-verified.
+  3. Any discrepancy raises an HTTPException 500 with an integrity error message.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import uuid
+from pathlib import Path
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import EvidenceFile
+from app.config import settings
+
+
+async def write_to_vault(
+    content_bytes: bytes,
+    sha256_hash: str,
+    original_filename: str,
+    case_id: str,
+    dataset_type: str,
+    uploaded_by: str,
+    db: AsyncSession,
+    template_id: str | None = None,
+    file_id: uuid.UUID | None = None,
+) -> EvidenceFile:
+    """
+    Persist a file upload to the immutable evidence vault.
+
+    Steps:
+      1. Reject duplicate SHA-256 within the same case (409 Conflict).
+      2. Write bytes to ``VAULT_PATH/{case_id}/{file_id}_{sanitized_filename}``.
+      3. Re-verify SHA-256 of the written file (chain-of-custody confirmation).
+      4. Create the EvidenceFile DB record and flush (but NOT commit — the
+         caller owns the transaction so it can roll back on later pipeline
+         failures).
+
+    Parameters
+    ----------
+    content_bytes:      Raw bytes from the validated upload.
+    sha256_hash:        SHA-256 hex digest pre-computed by validate_and_hash_upload.
+    original_filename:  The user-supplied filename (sanitised before use in path).
+    case_id:            UUID string of the owning case.
+    dataset_type:       'CDR', 'IPDR', 'TOWER', or 'CELL_SITE'.
+    uploaded_by:        UUID string of the uploading user.
+    db:                 Async SQLAlchemy session (open transaction).
+    template_id:        Optional UUID string of the matching parser template.
+
+    Returns
+    -------
+    The newly created (not yet committed) EvidenceFile ORM object.
+    """
+    # ------------------------------------------------------------------
+    # 1. Duplicate SHA-256 check within the case
+    # ------------------------------------------------------------------
+    result = await db.execute(
+        select(EvidenceFile).where(
+            EvidenceFile.case_id == uuid.UUID(case_id),
+            EvidenceFile.sha256_hash == sha256_hash,
+        )
+    )
+    existing: EvidenceFile | None = result.scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"File with SHA-256 {sha256_hash[:16]}… already exists in this case "
+                f"(file_id: {existing.file_id}). Duplicate uploads are rejected to "
+                "preserve evidence integrity."
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # 2. Build vault path and write bytes
+    # ------------------------------------------------------------------
+    file_id = file_id or uuid.uuid4()
+    safe_name = sanitize_filename(original_filename)
+    vault_dir = Path(settings.VAULT_PATH) / case_id
+    vault_dir.mkdir(parents=True, exist_ok=True)
+
+    vault_path = vault_dir / f"{file_id}_{safe_name}"
+
+    # Refuse to overwrite if a path already exists (belt-and-braces)
+    if vault_path.exists():
+        raise HTTPException(
+            status_code=500,
+            detail="Vault path collision — this should never happen. Contact admin.",
+        )
+
+    created = False
+    try:
+        with vault_path.open("xb") as vault_file:
+            created = True
+            vault_file.write(content_bytes)
+
+        # Re-verify SHA-256 of the bytes on disk before creating the DB row.
+        written_sha256 = hashlib.sha256(vault_path.read_bytes()).hexdigest()
+        if written_sha256 != sha256_hash:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "SHA-256 integrity check failed after vault write. "
+                    "The file on disk does not match the uploaded content. "
+                    "Upload rejected to protect chain-of-custody."
+                ),
+            )
+
+        evidence_file = EvidenceFile(
+            file_id=file_id,
+            case_id=uuid.UUID(case_id),
+            original_filename=original_filename,
+            file_size_bytes=len(content_bytes),
+            sha256_hash=sha256_hash,
+            vault_storage_path=str(vault_path),
+            dataset_type=dataset_type.upper(),
+            template_id=uuid.UUID(template_id) if template_id else None,
+            parser_version=settings.APP_VERSION,
+            uploaded_by=uuid.UUID(uploaded_by),
+        )
+        db.add(evidence_file)
+        await db.flush()
+    except Exception as exc:
+        if created:
+            try:
+                vault_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                exc.add_note(
+                    f"Failed to remove uncommitted vault file {vault_path}: "
+                    f"{cleanup_error}"
+                )
+        raise
+
+    return evidence_file
+
+
+def sanitize_filename(filename: str) -> str:
+    """
+    Strip path traversal characters and reduce to safe ASCII.
+
+    - Removes directory separators and null bytes.
+    - Replaces any character that is not alphanumeric, dot, underscore,
+      or hyphen with an underscore.
+    - Limits the result to 200 characters.
+    """
+    # Take only the base name (strip any path components)
+    name = Path(filename).name
+
+    # Remove null bytes and control characters
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name)
+
+    # Replace unsafe characters
+    name = re.sub(r"[^\w.\-]", "_", name)
+
+    # Collapse multiple consecutive underscores
+    name = re.sub(r"_+", "_", name)
+
+    # Truncate
+    return name[:200] or "upload"

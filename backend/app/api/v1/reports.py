@@ -1,0 +1,287 @@
+"""Case-scoped report generation and integrity-checked downloads."""
+from __future__ import annotations
+
+import hashlib
+import logging
+from pathlib import Path
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.core.audit import log_event
+from app.core.rbac import get_current_user, require_case_access, require_min_role
+from app.db.models import Case, CorrelationFinding, EvidenceFile, Report, User
+from app.db.session import get_db
+from app.reports.service import (
+    build_report_bytes,
+    build_report_manifest,
+    write_report_atomic,
+)
+from app.schemas.reports import ReportCreateRequest, ReportGenerateResponse, ReportResponse
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(
+    prefix="/api/v1/cases/{case_id}/reports",
+    tags=["Case Reports"],
+)
+
+
+async def _audit_report_read(
+    db: AsyncSession,
+    user: User,
+    case_id: uuid.UUID,
+    action: str,
+    report_id: uuid.UUID | None = None,
+) -> None:
+    context: dict[str, Any] = {"case_id": str(case_id)}
+    if report_id is not None:
+        context["report_id"] = str(report_id)
+    await log_event(
+        db=db,
+        action_type=action,
+        outcome="SUCCESS",
+        actor_id=user.user_id,
+        actor_username=user.username,
+        actor_role=user.role,
+        target_resource=f"/api/v1/cases/{case_id}/reports",
+        context=context,
+    )
+
+
+@router.post("", response_model=ReportGenerateResponse, status_code=201)
+async def generate_case_report(
+    case_id: uuid.UUID,
+    body: ReportCreateRequest,
+    current_user: User = Depends(require_min_role("INVESTIGATOR")),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> ReportGenerateResponse:
+    case_result = await db.execute(select(Case).where(Case.case_id == case_id))
+    case = case_result.scalar_one_or_none()
+    if case is None:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    evidence_count_result = await db.execute(
+        select(func.count()).select_from(EvidenceFile).where(
+            EvidenceFile.case_id == case_id
+        )
+    )
+    finding_count_result = await db.execute(
+        select(func.count()).select_from(CorrelationFinding).where(
+            CorrelationFinding.case_id == case_id
+        )
+    )
+    evidence_count = int(evidence_count_result.scalar_one())
+    finding_count = int(finding_count_result.scalar_one())
+    if evidence_count > 10_000 or finding_count > 20_000:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "Report scope exceeds the safe generation limits "
+                "(10,000 evidence files or 20,000 findings). Nothing was truncated."
+            ),
+        )
+
+    evidence_result = await db.execute(
+        select(EvidenceFile)
+        .where(EvidenceFile.case_id == case_id)
+        .order_by(EvidenceFile.file_id)
+    )
+    evidence_files = list(evidence_result.scalars().all())
+    finding_result = await db.execute(
+        select(CorrelationFinding)
+        .where(CorrelationFinding.case_id == case_id)
+        .order_by(CorrelationFinding.finding_id)
+    )
+    findings = list(finding_result.scalars().all())
+
+    generated_at = datetime.now(timezone.utc)
+    report_id = uuid.uuid4()
+    manifest = build_report_manifest(
+        case=case,
+        evidence_files=evidence_files,
+        findings=findings,
+        generated_by=current_user.user_id,
+        generated_at=generated_at,
+        app_version=settings.APP_VERSION,
+    )
+    try:
+        content = build_report_bytes(body.report_type, manifest)
+    except (ImportError, OSError) as exc:
+        if body.report_type == "PDF":
+            raise HTTPException(
+                status_code=503,
+                detail="PDF generation dependency is unavailable; no report was stored.",
+            ) from exc
+        raise
+
+    artifact_path: str | None = None
+    try:
+        artifact_path, artifact_hash = write_report_atomic(
+            report_id=report_id,
+            case_id=case_id,
+            report_type=body.report_type,
+            content=content,
+        )
+        report = Report(
+            report_id=report_id,
+            case_id=case_id,
+            report_type=body.report_type,
+            filter_snapshot_json={
+                "scope": "all case evidence and findings at generation time",
+                "finding_filter": "all",
+            },
+            report_sha256=artifact_hash,
+            storage_path=artifact_path,
+            manifest_json=manifest,
+            generated_by=current_user.user_id,
+            app_version=settings.APP_VERSION,
+            generated_at=generated_at,
+        )
+        db.add(report)
+        await db.flush()
+        await log_event(
+            db=db,
+            action_type="REPORT_GENERATED",
+            outcome="SUCCESS",
+            actor_id=current_user.user_id,
+            actor_username=current_user.username,
+            actor_role=current_user.role,
+            target_resource=f"/api/v1/cases/{case_id}/reports/{report_id}",
+            context={
+                "case_id": str(case_id),
+                "report_id": str(report_id),
+                "report_type": body.report_type,
+                "report_sha256": artifact_hash,
+                "evidence_file_count": len(evidence_files),
+                "finding_count": len(findings),
+            },
+        )
+        await db.commit()
+    except Exception as exc:
+        try:
+            await db.rollback()
+        except Exception as rollback_error:
+            exc.add_note(f"Database rollback failed: {rollback_error}")
+        if artifact_path is not None:
+            try:
+                Path(artifact_path).unlink(missing_ok=True)
+            except OSError:
+                logger.exception(
+                    "Failed to clean up report artifact after database failure; report_id=%s",
+                    report_id,
+                )
+        raise
+
+    response = ReportGenerateResponse(
+        report_id=report_id,
+        case_id=case_id,
+        report_type=body.report_type,
+        filter_snapshot_json=report.filter_snapshot_json,
+        report_sha256=artifact_hash,
+        manifest_json=manifest,
+        generated_by=current_user.user_id,
+        app_version=settings.APP_VERSION,
+        generated_at=generated_at,
+        download_url=f"/api/v1/cases/{case_id}/reports/{report_id}/download",
+    )
+    return response
+
+
+@router.get("", response_model=list[ReportResponse])
+async def list_case_reports(
+    case_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> list[ReportResponse]:
+    result = await db.execute(
+        select(Report)
+        .where(Report.case_id == case_id)
+        .order_by(Report.generated_at.desc(), Report.report_id)
+    )
+    reports = list(result.scalars().all())
+    await _audit_report_read(db, current_user, case_id, "REPORT_LIST_VIEWED")
+    return [ReportResponse.model_validate(report) for report in reports]
+
+
+@router.get("/{report_id}/download")
+async def download_case_report(
+    case_id: uuid.UUID,
+    report_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    result = await db.execute(
+        select(Report).where(
+            Report.report_id == report_id,
+            Report.case_id == case_id,
+        )
+    )
+    report = result.scalar_one_or_none()
+    if report is None:
+        raise HTTPException(status_code=404, detail="Report not found.")
+    if not report.storage_path or not report.report_sha256:
+        raise HTTPException(
+            status_code=410,
+            detail="This report has no available stored artifact.",
+        )
+
+    root = Path(settings.REPORT_PATH).resolve()
+    path = Path(report.storage_path).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        logger.error("Stored report path is outside configured report storage.")
+        raise HTTPException(
+            status_code=500,
+            detail="Report artifact location failed integrity validation.",
+        ) from exc
+
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=410,
+            detail="The stored report artifact is unavailable.",
+        ) from exc
+    except OSError as exc:
+        logger.exception("Could not read report artifact; report_id=%s", report_id)
+        raise HTTPException(
+            status_code=500,
+            detail="The report artifact could not be read.",
+        ) from exc
+
+    actual_hash = hashlib.sha256(content).hexdigest()
+    if actual_hash != report.report_sha256:
+        logger.error("Report artifact hash mismatch; report_id=%s", report_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Report artifact integrity verification failed.",
+        )
+
+    await _audit_report_read(
+        db,
+        current_user,
+        case_id,
+        "REPORT_DOWNLOADED",
+        report_id,
+    )
+    media_type = (
+        "application/pdf"
+        if report.report_type == "PDF"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    filename = f"trace-tel-{case_id}-{report_id}.{report.report_type.lower()}"
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

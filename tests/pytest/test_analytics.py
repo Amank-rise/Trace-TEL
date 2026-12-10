@@ -1,0 +1,395 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import polars as pl
+
+from app.analytics.service import (
+    build_case_summary,
+    build_timeline,
+    generate_candidate_findings,
+    top_contacts,
+    top_ipdr_destinations,
+    tower_observations,
+)
+
+
+def test_summary_aggregates_quality_metrics_per_dataset():
+    files = [
+        SimpleNamespace(
+            dataset_type="CDR",
+            total_rows=5,
+            valid_rows=3,
+            duplicate_rows=1,
+            error_rows=2,
+        ),
+        SimpleNamespace(
+            dataset_type="TOWER",
+            total_rows=2,
+            valid_rows=2,
+            duplicate_rows=0,
+            error_rows=0,
+        ),
+    ]
+
+    summary = build_case_summary(files)
+
+    assert summary["evidence_files"] == 2
+    assert summary["datasets"]["CDR"]["rows"] == 5
+    assert summary["datasets"]["TOWER"]["valid_rows"] == 2
+    assert summary["quality_totals"] == {
+        "rows": 7,
+        "valid_rows": 5,
+        "duplicate_rows": 1,
+        "error_rows": 2,
+    }
+
+
+def test_top_contacts_excludes_duplicate_rows_and_retains_source_refs():
+    cdr = pl.DataFrame(
+        [
+            {
+                "a_party_norm": "A",
+                "b_party_norm": "B",
+                "duration_sec": 30.0,
+                "start_time_utc": "2024-01-01T00:00:00+00:00",
+                "validation_flags": [],
+                "file_id": "file-1",
+                "source_row_num": 1,
+            },
+            {
+                "a_party_norm": "A",
+                "b_party_norm": "B",
+                "duration_sec": 90.0,
+                "start_time_utc": "2024-01-01T00:01:00+00:00",
+                "validation_flags": ["DUPLICATE_ROW"],
+                "file_id": "file-1",
+                "source_row_num": 2,
+            },
+            {
+                "a_party_norm": "C",
+                "b_party_norm": "D",
+                "duration_sec": 20.0,
+                "start_time_utc": "2024-01-01T00:02:00+00:00",
+                "validation_flags": ["DUPLICATE_ROW"],
+                "file_id": "file-2",
+                "source_row_num": 1,
+            },
+        ]
+    )
+
+    result = top_contacts(cdr, "A")
+
+    assert result["duplicates_excluded"] == 1
+    assert result["contacts"][0]["contact"] == "B"
+    assert result["contacts"][0]["record_count"] == 1
+    assert result["contacts"][0]["total_duration_sec"] == 30.0
+    assert result["contacts"][0]["source_refs"] == [
+        {"file_id": "file-1", "source_row_num": 1}
+    ]
+
+
+def test_timeline_merges_sources_and_applies_aware_time_bounds():
+    datasets = {
+        "CDR": pl.DataFrame(
+            [
+                {
+                    "a_party_norm": "SUB",
+                    "b_party_norm": "OTHER",
+                    "start_time_utc": "2024-01-01T00:00:00+00:00",
+                    "first_cell_id_norm": "CELL-1",
+                    "validation_flags": [],
+                    "file_id": "cdr-file",
+                    "source_row_num": 1,
+                }
+            ]
+        ),
+        "IPDR": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "SUB",
+                    "session_start_utc": "2024-01-01T00:05:00+00:00",
+                    "dst_ip": "192.0.2.1",
+                    "validation_flags": [],
+                    "file_id": "ipdr-file",
+                    "source_row_num": 2,
+                }
+            ]
+        ),
+        "TOWER": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "SUB",
+                    "event_time_utc": "2024-01-01T00:10:00+00:00",
+                    "cell_id_norm": "CELL-2",
+                    "validation_flags": [],
+                    "file_id": "tower-file",
+                    "source_row_num": 3,
+                }
+            ]
+        ),
+    }
+    start = datetime(2024, 1, 1, 0, 4, tzinfo=timezone.utc)
+    end = datetime(2024, 1, 1, 0, 11, tzinfo=timezone.utc)
+
+    events, total = build_timeline(
+        datasets,
+        "SUB",
+        start_utc=start,
+        end_utc=end,
+    )
+
+    assert total == 2
+    assert [event["dataset_type"] for event in events] == ["IPDR", "TOWER"]
+    assert events[0]["source_ref"]["file_id"] == "ipdr-file"
+
+
+def test_ipdr_destinations_exclude_invalid_and_duplicate_rows():
+    ipdr = pl.DataFrame(
+        [
+            {
+                "subscriber_id_norm": "SUB",
+                "dst_ip": "192.0.2.1",
+                "dst_port": 443,
+                "protocol": "TCP",
+                "bytes_uplink": 10,
+                "bytes_downlink": 20,
+                "validation_flags": [],
+                "file_id": "ipdr-file",
+                "source_row_num": 1,
+            },
+            {
+                "subscriber_id_norm": "SUB",
+                "dst_ip": "invalid",
+                "dst_port": 443,
+                "protocol": "TCP",
+                "validation_flags": ["INVALID_IP_ADDRESS"],
+                "file_id": "ipdr-file",
+                "source_row_num": 2,
+            },
+            {
+                "subscriber_id_norm": "SUB",
+                "dst_ip": "192.0.2.1",
+                "dst_port": 443,
+                "protocol": "TCP",
+                "validation_flags": ["DUPLICATE_ROW"],
+                "file_id": "ipdr-file",
+                "source_row_num": 3,
+            },
+        ]
+    )
+
+    result = top_ipdr_destinations(ipdr, "SUB")
+
+    assert result["duplicates_excluded"] == 1
+    assert result["invalid_destination_rows"] == 1
+    assert result["destinations"][0]["session_count"] == 1
+    assert result["destinations"][0]["total_bytes"] == 30
+
+
+def test_tower_observations_explicitly_disclaim_exact_coordinates():
+    tower = pl.DataFrame(
+        [
+            {
+                "subscriber_id_norm": "SUB",
+                "event_time_utc": "2024-01-01T00:00:00+00:00",
+                "cell_id_norm": "CELL-1",
+                "validation_flags": [],
+                "file_id": "tower-file",
+                "source_row_num": 1,
+            }
+        ]
+    )
+
+    observations, total = tower_observations(tower, cell_id="CELL-1")
+
+    assert total == 1
+    assert "does not establish exact device coordinates" in observations[0]["interpretation"]
+
+
+def test_analytics_views_apply_aware_time_filters_and_keep_source_references():
+    start = datetime(2024, 1, 1, 12, 0, tzinfo=timezone.utc)
+    end = datetime(2024, 1, 1, 14, 0, tzinfo=timezone.utc)
+    cdr = pl.DataFrame(
+        [
+            {
+                "a_party_norm": "SUB",
+                "b_party_norm": "OLD",
+                "start_time_utc": "2024-01-01T11:00:00+00:00",
+                "duration_sec": 30,
+                "validation_flags": [],
+                "file_id": "cdr-1",
+                "source_row_num": 1,
+            },
+            {
+                "a_party_norm": "SUB",
+                "b_party_norm": "NEW",
+                "start_time_utc": "2024-01-01T13:00:00+00:00",
+                "duration_sec": 60,
+                "validation_flags": [],
+                "file_id": "cdr-1",
+                "source_row_num": 2,
+            },
+        ]
+    )
+    ipdr = pl.DataFrame(
+        [
+            {
+                "subscriber_id_norm": "SUB",
+                "dst_ip": "192.0.2.1",
+                "dst_port": 443,
+                "protocol": "TCP",
+                "bytes_uplink": 10,
+                "bytes_downlink": 20,
+                "session_start_utc": "2024-01-01T11:00:00+00:00",
+                "validation_flags": [],
+                "file_id": "ipdr-1",
+                "source_row_num": 1,
+            },
+            {
+                "subscriber_id_norm": "SUB",
+                "dst_ip": "192.0.2.2",
+                "dst_port": 443,
+                "protocol": "TCP",
+                "bytes_uplink": 20,
+                "bytes_downlink": 40,
+                "session_start_utc": "2024-01-01T13:00:00+00:00",
+                "validation_flags": [],
+                "file_id": "ipdr-1",
+                "source_row_num": 2,
+            },
+        ]
+    )
+    tower = pl.DataFrame(
+        [
+            {
+                "subscriber_id_norm": "SUB",
+                "cell_id_norm": "CELL-OLD",
+                "event_time_utc": "2024-01-01T11:00:00+00:00",
+                "validation_flags": [],
+                "file_id": "tower-1",
+                "source_row_num": 1,
+            },
+            {
+                "subscriber_id_norm": "SUB",
+                "cell_id_norm": "CELL-NEW",
+                "event_time_utc": "2024-01-01T13:00:00+00:00",
+                "validation_flags": [],
+                "file_id": "tower-1",
+                "source_row_num": 2,
+            },
+        ]
+    )
+
+    contacts = top_contacts(cdr, "SUB", start_utc=start, end_utc=end)
+    destinations = top_ipdr_destinations(ipdr, "SUB", start_utc=start, end_utc=end)
+    observations, total = tower_observations(
+        tower,
+        subscriber_id="SUB",
+        start_utc=start,
+        end_utc=end,
+    )
+
+    assert [item["contact"] for item in contacts["contacts"]] == ["NEW"]
+    assert contacts["contacts"][0]["source_refs"][0]["source_row_num"] == 2
+    assert [item["destination_ip"] for item in destinations["destinations"]] == ["192.0.2.2"]
+    assert destinations["destinations"][0]["source_refs"][0]["source_row_num"] == 2
+    assert total == 1
+    assert observations[0]["cell_id"] == "CELL-NEW"
+    assert observations[0]["source_ref"]["source_row_num"] == 2
+
+
+def test_correlations_are_deterministic_source_linked_and_caveated():
+    datasets = {
+        "CDR": pl.DataFrame(
+            [
+                {
+                    "a_party_norm": "A",
+                    "b_party_norm": "COMMON",
+                    "imei_norm": "IMEI-X",
+                    "first_cell_id_norm": "CELL-1",
+                    "last_cell_id_norm": None,
+                    "start_time_utc": "2024-01-01T00:00:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 1,
+                },
+                {
+                    "a_party_norm": "B",
+                    "b_party_norm": "COMMON",
+                    "imei_norm": "IMEI-X",
+                    "first_cell_id_norm": "CELL-1",
+                    "last_cell_id_norm": None,
+                    "start_time_utc": "2024-01-01T00:02:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 2,
+                },
+            ]
+        ),
+        "IPDR": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "A",
+                    "dst_ip": "192.0.2.10",
+                    "session_start_utc": "2024-01-01T00:01:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "ipdr-1",
+                    "source_row_num": 1,
+                }
+            ]
+        ),
+        "TOWER": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "A",
+                    "cell_id_norm": "CELL-1",
+                    "event_time_utc": "2024-01-01T00:01:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "tower-1",
+                    "source_row_num": 1,
+                },
+                {
+                    "subscriber_id_norm": "B",
+                    "cell_id_norm": "CELL-1",
+                    "event_time_utc": "2024-01-01T00:03:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "tower-1",
+                    "source_row_num": 2,
+                },
+            ]
+        ),
+    }
+
+    findings, stats = generate_candidate_findings(datasets)
+    codes = {finding["rule_code"] for finding in findings}
+
+    assert codes == {
+        "CDR_TOWER_SYNC",
+        "CDR_IPDR_BURST",
+        "CO_LOCATION",
+        "SIM_SWAP_CANDIDATE",
+        "COMMON_CONTACT_BRIDGE",
+    }
+    assert stats["candidate_count"] == len(findings)
+    assert all(finding["source_refs_json"]["evidence"] for finding in findings)
+    assert all(finding["confidence_note"] for finding in findings)
+
+
+def test_correlation_run_refuses_oversized_input_instead_of_truncating():
+    cdr = pl.DataFrame(
+        [
+            {
+                "start_time_utc": "2024-01-01T00:00:00+00:00",
+                "validation_flags": [],
+            }
+        ]
+    )
+    empty = pl.DataFrame()
+    datasets = {"CDR": cdr, "IPDR": empty, "TOWER": empty}
+
+    import pytest
+
+    with pytest.raises(ValueError, match="more than 10,000"):
+        generate_candidate_findings(datasets, max_records=0)
