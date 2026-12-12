@@ -116,3 +116,42 @@ class FindingReviewRequest(BaseModel):
     analyst_note: str | None = Field(default=None, max_length=5000)
 
 
+class InsightsResponse(BaseModel):
+    subscriber_id: str | None
+    hourly_activity: list[dict[str, Any]]
+    night_activity: dict[str, Any]
+    call_types: list[dict[str, Any]]
+    duration_buckets: list[dict[str, Any]]
+    ipdr_protocols: list[dict[str, Any]]
+    silent_periods: list[dict[str, Any]]
+    short_duration_bursts: list[dict[str, Any]]
+    limitations: list[str]
+
+
+class LinkGraphResponse(BaseModel):
+    subscriber_id: str | None
+    total_nodes: int
+    truncated: bool
+    nodes: list[dict[str, Any]]
+    edges: list[dict[str, Any]]
+    limitations: list[str]
+
+
+class CompareSubscribersResponse(BaseModel):
+    subscribers: list[str]
+    per_subscriber: list[dict[str, Any]]
+    shared_contacts: list[dict[str, Any]]
+    shared_cells: list[dict[str, Any]]
+    shared_imeis: list[dict[str, Any]]
+    limitations: list[str]
+
+
+class TrajectoryResponse(BaseModel):
+    subscriber_id: str | None
+    cell_sites: list[dict[str, Any]]
+    total_matching: int
+    points: list[dict[str, Any]]
+    unmapped_cell_ids: list[str]
+    limitations: list[str]
+
+

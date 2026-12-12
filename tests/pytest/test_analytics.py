@@ -7,7 +7,11 @@ import polars as pl
 
 from app.analytics.service import (
     build_case_summary,
+    build_insights,
+    build_link_graph,
     build_timeline,
+    build_trajectory,
+    compare_subscribers,
     generate_candidate_findings,
     top_contacts,
     top_ipdr_destinations,
@@ -195,6 +199,7 @@ def test_tower_observations_explicitly_disclaim_exact_coordinates():
                 "subscriber_id_norm": "SUB",
                 "event_time_utc": "2024-01-01T00:00:00+00:00",
                 "cell_id_norm": "CELL-1",
+                "sector": 1,
                 "validation_flags": [],
                 "file_id": "tower-file",
                 "source_row_num": 1,
@@ -205,6 +210,7 @@ def test_tower_observations_explicitly_disclaim_exact_coordinates():
     observations, total = tower_observations(tower, cell_id="CELL-1")
 
     assert total == 1
+    assert observations[0]["sector"] == "1"
     assert "does not establish exact device coordinates" in observations[0]["interpretation"]
 
 
@@ -375,6 +381,195 @@ def test_correlations_are_deterministic_source_linked_and_caveated():
     assert stats["candidate_count"] == len(findings)
     assert all(finding["source_refs_json"]["evidence"] for finding in findings)
     assert all(finding["confidence_note"] for finding in findings)
+
+
+def test_correlations_merge_multiple_matches_for_same_entity_pair():
+    datasets = {
+        "CDR": pl.DataFrame(
+            [
+                {
+                    "a_party_norm": "A",
+                    "b_party_norm": "B",
+                    "start_time_utc": "2024-01-01T00:00:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 1,
+                },
+                {
+                    "a_party_norm": "A",
+                    "b_party_norm": "C",
+                    "start_time_utc": "2024-01-01T00:01:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 2,
+                },
+            ]
+        ),
+        "IPDR": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "A",
+                    "dst_ip": "192.0.2.10",
+                    "session_start_utc": "2024-01-01T00:01:30+00:00",
+                    "validation_flags": [],
+                    "file_id": "ipdr-1",
+                    "source_row_num": 1,
+                }
+            ]
+        ),
+        "TOWER": pl.DataFrame(),
+    }
+
+    findings, _ = generate_candidate_findings(datasets, window_seconds=300)
+
+    burst = [f for f in findings if f["rule_code"] == "CDR_IPDR_BURST"]
+    assert len(burst) == 1
+    assert burst[0]["source_refs_json"]["source_ref_count"] == 3
+
+
+def test_insights_detects_night_activity_silent_gaps_and_short_bursts():
+    datasets = {
+        "CDR": pl.DataFrame(
+            [
+                {
+                    "a_party_norm": "+919876543210",
+                    "b_party_norm": "+919871234567",
+                    "call_type": "VOICE_MOC",
+                    "duration_sec": 8,
+                    "start_time_utc": "2024-11-15T17:00:00+00:00",  # 22:30 IST (night)
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 1,
+                },
+                {
+                    "a_party_norm": "+919876543210",
+                    "b_party_norm": "+919871234567",
+                    "call_type": "VOICE_MOC",
+                    "duration_sec": 10,
+                    "start_time_utc": "2024-11-15T17:05:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 2,
+                },
+                {
+                    "a_party_norm": "+919876543210",
+                    "b_party_norm": "+919871234567",
+                    "call_type": "VOICE_MOC",
+                    "duration_sec": 12,
+                    "start_time_utc": "2024-11-15T17:10:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 3,
+                },
+                {
+                    "a_party_norm": "+919876543210",
+                    "b_party_norm": "+919871234567",
+                    "call_type": "VOICE_MOC",
+                    "duration_sec": 120,
+                    "start_time_utc": "2024-11-16T12:00:00+00:00",  # > 18h later
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 4,
+                },
+            ]
+        ),
+        "IPDR": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "+919876543210",
+                    "protocol": "TCP",
+                    "bytes_uplink": 100,
+                    "bytes_downlink": 200,
+                    "session_start_utc": "2024-11-15T17:15:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "ipdr-1",
+                    "source_row_num": 1,
+                }
+            ]
+        ),
+        "TOWER": pl.DataFrame(),
+    }
+
+    insights = build_insights(datasets, subscriber_id="+919876543210", gap_hours=12.0)
+
+    assert insights["night_activity"]["night_cdr_count"] == 3
+    assert insights["night_activity"]["total_cdr_count"] == 4
+    assert len(insights["silent_periods"]) == 1
+    assert insights["silent_periods"][0]["duration_hours"] > 18.0
+    assert len(insights["short_duration_bursts"]) == 1
+    assert insights["short_duration_bursts"][0]["call_count"] == 3
+
+
+def test_link_graph_compare_and_trajectory():
+    datasets = {
+        "CDR": pl.DataFrame(
+            [
+                {
+                    "a_party_norm": "SUB-1",
+                    "b_party_norm": "COMMON",
+                    "imei_norm": "IMEI-99",
+                    "first_cell_id_norm": "Cell_101",
+                    "start_time_utc": "2024-11-15T10:00:00+00:00",
+                    "duration_sec": 25,
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 1,
+                },
+                {
+                    "a_party_norm": "SUB-2",
+                    "b_party_norm": "COMMON",
+                    "imei_norm": "IMEI-99",
+                    "first_cell_id_norm": "Cell_101",
+                    "start_time_utc": "2024-11-15T10:02:00+00:00",
+                    "duration_sec": 40,
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 2,
+                },
+            ]
+        ),
+        "IPDR": pl.DataFrame(),
+        "TOWER": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "SUB-1",
+                    "cell_id_norm": "Cell_101",
+                    "event_time_utc": "2024-11-15T10:01:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "tower-1",
+                    "source_row_num": 1,
+                }
+            ]
+        ),
+    }
+
+    graph = build_link_graph(datasets)
+    assert any(n["id"] == "IMEI:IMEI-99" and n["alert"] for n in graph["nodes"])
+    assert any(e["kind"] == "CALL" and e["source_refs"] for e in graph["edges"])
+
+    comparison = compare_subscribers(datasets, ["SUB-1", "SUB-2"])
+    assert comparison["shared_contacts"][0]["contact"] == "COMMON"
+    assert comparison["shared_cells"][0]["cell_id"] == "Cell_101"
+    assert comparison["shared_cells"][0]["min_time_delta_sec"] == 60
+    assert comparison["shared_imeis"][0]["imei"] == "IMEI-99"
+
+    traj = build_trajectory(
+        datasets,
+        cell_sites=[
+            {
+                "cell_id_norm": "Cell_101",
+                "latitude": 28.628,
+                "longitude": 77.219,
+                "azimuth_deg": 0,
+                "beamwidth_deg": 120,
+                "estimated_range_m": 1200,
+                "verification_status": "VERIFIED",
+            }
+        ],
+        subscriber_id="SUB-1",
+    )
+    assert traj["total_matching"] == 2
+    assert traj["points"][0]["latitude"] == 28.628
 
 
 def test_correlation_run_refuses_oversized_input_instead_of_truncating():

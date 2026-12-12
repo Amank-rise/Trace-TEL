@@ -244,4 +244,192 @@ export interface ReportRecord {
   generated_at: string;
 }
 
+export interface SourceRef {
+  file_id: string | null;
+  source_row_num: number | null;
+}
+
+export interface InsightsResult {
+  subscriber_id: string | null;
+  hourly_activity: Array<{
+    hour_ist: number;
+    label: string;
+    cdr_count: number;
+    ipdr_count: number;
+    tower_count: number;
+    is_night: boolean;
+  }>;
+  night_activity: {
+    night_cdr_count: number;
+    total_cdr_count: number;
+    night_share_pct: number;
+    window_label: string;
+  };
+  call_types: Array<{ call_type: string; count: number }>;
+  duration_buckets: Array<{ bucket: string; count: number }>;
+  ipdr_protocols: Array<{
+    protocol: string;
+    session_count: number;
+    bytes_uplink: number;
+    bytes_downlink: number;
+  }>;
+  silent_periods: Array<{
+    subscriber_id: string;
+    start_utc: string;
+    end_utc: string;
+    duration_hours: number;
+    before_dataset: string;
+    after_dataset: string;
+    before_ref: SourceRef;
+    after_ref: SourceRef;
+  }>;
+  short_duration_bursts: Array<{
+    subscriber_id: string;
+    call_count: number;
+    window_start_utc: string;
+    window_end_utc: string;
+    source_refs: SourceRef[];
+  }>;
+  limitations: string[];
+}
+
+export interface LinkGraphNode {
+  id: string;
+  label: string;
+  kind: 'SUBSCRIBER' | 'IMEI' | 'CELL' | 'IP';
+  alert: boolean;
+  degree: number;
+}
+
+export interface LinkGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  kind: 'CALL' | 'USES_IMEI' | 'OBSERVED_AT_CELL' | 'IP_SESSION';
+  weight: number;
+  total_duration_sec: number;
+  label: string;
+  alert: boolean;
+  source_refs: SourceRef[];
+}
+
+export interface LinkGraphResult {
+  subscriber_id: string | null;
+  total_nodes: number;
+  truncated: boolean;
+  nodes: LinkGraphNode[];
+  edges: LinkGraphEdge[];
+  limitations: string[];
+}
+
+export interface CompareSubscribersResult {
+  subscribers: string[];
+  per_subscriber: Array<{
+    subscriber_id: string;
+    cdr_count: number;
+    ipdr_count: number;
+    tower_count: number;
+    unique_contacts: number;
+    unique_cells: number;
+    imeis: string[];
+  }>;
+  shared_contacts: Array<{
+    contact: string;
+    subscriber_counts: Record<string, number>;
+    source_refs: SourceRef[];
+  }>;
+  shared_cells: Array<{
+    cell_id: string;
+    subscriber_counts: Record<string, number>;
+    min_time_delta_sec: number | null;
+    source_refs: SourceRef[];
+  }>;
+  shared_imeis: Array<{
+    imei: string;
+    subscriber_counts: Record<string, number>;
+    source_refs: SourceRef[];
+  }>;
+  limitations: string[];
+}
+
+export interface TrajectorySite {
+  cell_id_norm: string;
+  latitude: number;
+  longitude: number;
+  azimuth_deg: number | null;
+  beamwidth_deg: number;
+  estimated_range_m: number;
+  operator: string | null;
+  site_address: string | null;
+  verification_status: string;
+  source_provenance: string | null;
+}
+
+export interface TrajectoryPoint {
+  dataset_type: 'CDR' | 'TOWER';
+  subscriber_id: string | null;
+  cell_id: string;
+  timestamp_utc: string | null;
+  event_type: string;
+  latitude: number;
+  longitude: number;
+  azimuth_deg: number | null;
+  beamwidth_deg: number;
+  estimated_range_m: number;
+  operator: string | null;
+  site_address: string | null;
+  verification_status: string;
+  source_ref: SourceRef;
+}
+
+export interface TrajectoryResult {
+  subscriber_id: string | null;
+  cell_sites: TrajectorySite[];
+  total_matching: number;
+  points: TrajectoryPoint[];
+  unmapped_cell_ids: string[];
+  limitations: string[];
+}
+
+export interface AnalystNoteRecord {
+  note_id: string;
+  case_id: string;
+  entity_type: string | null;
+  entity_value: string | null;
+  note_text: string;
+  is_bookmarked: boolean;
+  author_id: string;
+  author_username: string | null;
+  created_at: string;
+}
+
+export interface AuditLogEntry {
+  seq_id: number;
+  event_time_utc: string;
+  actor_id: string | null;
+  actor_username: string | null;
+  actor_role: string | null;
+  client_ip: string | null;
+  action_type: string;
+  target_resource: string | null;
+  outcome: string | null;
+  context_json: Record<string, unknown>;
+  prev_entry_hash: string;
+  entry_hash: string;
+}
+
+export interface AuditVerifyResult {
+  chain_intact: boolean;
+  total_entries: number;
+  broken_at_seq_id: number | null;
+}
+
+export interface DemoGenerateResult {
+  case_id: string;
+  case_number: string;
+  title: string;
+  output_files: Record<string, string>;
+  record_counts: Record<string, number>;
+}
+
 export const apiClient = api;

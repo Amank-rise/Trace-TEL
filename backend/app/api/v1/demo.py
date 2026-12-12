@@ -10,6 +10,7 @@ Returns the generated file names and the new case_id.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import sys
 import uuid
 from pathlib import Path
@@ -20,10 +21,17 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.evidence import _load_dataframe
 from app.core.audit import log_event
 from app.core.rbac import require_min_role
-from app.db.models import Case, CaseMember, User
+from app.db.models import Case, CaseMember, CellSiteReference, User
 from app.db.session import get_db
+from app.ingestion.cell_site import normalize_cell_site_rows
+from app.ingestion.fuzzy_mapper import map_columns
+from app.ingestion.normaliser import normalise_dataframe
+from app.ingestion.parquet_writer import write_parquet
+from app.ingestion.preamble_detector import detect_header_row
+from app.ingestion.vault_writer import write_to_vault
 
 router = APIRouter(prefix="/api/v1/demo", tags=["Demo"])
 
@@ -47,6 +55,7 @@ if _SCRIPTS_DIR not in sys.path:
 class DemoGenerateRequest(BaseModel):
     volume: str = "small"      # small | medium | large
     seed: int = 42
+    auto_ingest: bool = False
 
 
 class DemoGenerateResponse(BaseModel):
@@ -128,13 +137,22 @@ async def generate_demo_case(
     case_number = "DEMO-MIDNIGHT-001"
     existing = await db.execute(select(Case).where(Case.case_number == case_number))
     if existing.scalar_one_or_none() is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                f"Demo case '{case_number}' already exists. "
-                "Delete it or use a different case number."
-            ),
-        )
+        if not body.auto_ingest:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Demo case '{case_number}' already exists. "
+                    "Delete it or use a different case number."
+                ),
+            )
+        suffix = 2
+        while True:
+            candidate = f"DEMO-MIDNIGHT-{suffix:03d}"
+            exists = await db.execute(select(Case).where(Case.case_number == candidate))
+            if exists.scalar_one_or_none() is None:
+                case_number = candidate
+                break
+            suffix += 1
 
     # Validate volume parameter
     if body.volume not in ("small", "medium", "large"):
@@ -200,6 +218,96 @@ async def generate_demo_case(
     )
     db.add(membership)
     await db.flush()
+
+    if body.auto_ingest:
+        ingest_targets = [
+            ("CDR", output_paths.get("format_a_jio_cdr")),
+            ("IPDR", output_paths.get("format_a_jio_ipdr")),
+            ("TOWER", output_paths.get("format_a_jio_tower")),
+        ]
+        for dataset_type, raw_path in ingest_targets:
+            if not raw_path or not Path(raw_path).is_file():
+                continue
+            file_path = Path(raw_path)
+            content = file_path.read_bytes()
+            sha256_hash = hashlib.sha256(content).hexdigest()
+            file_type = "xlsx" if content[:4] == b"PK\x03\x04" else "csv"
+            header_row_index, delimiter = detect_header_row(content)
+            df_raw = _load_dataframe(content, file_type, header_row_index, delimiter)
+            if df_raw.is_empty():
+                continue
+            mappings = map_columns(df_raw.columns, dataset_type)
+            file_id = uuid.uuid4()
+            df_norm, quality = normalise_dataframe(
+                df=df_raw,
+                column_mappings=mappings,
+                dataset_type=dataset_type,
+                file_id=str(file_id),
+                timezone_default="Asia/Kolkata",
+            )
+            ef = await write_to_vault(
+                content_bytes=content,
+                sha256_hash=sha256_hash,
+                original_filename=file_path.name,
+                case_id=str(new_case.case_id),
+                dataset_type=dataset_type,
+                uploaded_by=str(current_user.user_id),
+                db=db,
+                file_id=file_id,
+            )
+            write_parquet(
+                df=df_norm,
+                case_id=str(new_case.case_id),
+                dataset_type=dataset_type,
+                file_id=str(file_id),
+            )
+            ef.total_rows = quality["total_rows"]
+            ef.valid_rows = quality["valid_rows"]
+            ef.duplicate_rows = quality["duplicate_rows"]
+            ef.error_rows = quality["error_rows"]
+
+        seed_csv = _BACKEND_ROOT / "data" / "cell_site_reference_seed.csv"
+        if seed_csv.is_file():
+            seed_bytes = seed_csv.read_bytes()
+            seed_sha = hashlib.sha256(seed_bytes).hexdigest()
+            h_idx, delim = detect_header_row(seed_bytes)
+            df_seed = _load_dataframe(seed_bytes, "csv", h_idx, delim)
+            seed_rows, _ = normalize_cell_site_rows(df_seed)
+            existing_ids_result = await db.execute(
+                select(CellSiteReference.cell_id_norm).where(
+                    CellSiteReference.cell_id_norm.in_(
+                        [row["cell_id_norm"] for row in seed_rows]
+                    )
+                )
+            )
+            existing_ids = {row[0] for row in existing_ids_result.all()}
+            new_seed_rows = [
+                row for row in seed_rows if row["cell_id_norm"] not in existing_ids
+            ]
+            if new_seed_rows:
+                seed_ef = await write_to_vault(
+                    content_bytes=seed_bytes,
+                    sha256_hash=seed_sha,
+                    original_filename=seed_csv.name,
+                    case_id=str(new_case.case_id),
+                    dataset_type="CELL_SITE",
+                    uploaded_by=str(current_user.user_id),
+                    db=db,
+                )
+                for row in new_seed_rows:
+                    row["source_evidence_file_id"] = seed_ef.file_id
+                    if row["source_provenance"] is None:
+                        row["source_provenance"] = f"UPLOAD_SHA256:{seed_sha}"
+                    db.add(
+                        CellSiteReference(
+                            **{
+                                key: value
+                                for key, value in row.items()
+                                if key != "_provided_fields"
+                            }
+                        )
+                    )
+        await db.flush()
 
     # ------------------------------------------------------------------ #
     # 4. Audit log                                                        #

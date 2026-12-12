@@ -16,9 +16,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import log_event
 from app.core.rbac import get_current_user, require_case_access, require_min_role
-from app.db.models import Case, CaseMember, User
+from app.db.models import AnalystNote, Case, CaseMember, User
 from app.db.session import get_db
-from app.schemas.auth import AddCaseMemberRequest, CaseCreate, CaseResponse
+from app.schemas.auth import (
+    AddCaseMemberRequest,
+    AnalystNoteCreate,
+    AnalystNotePatch,
+    AnalystNoteResponse,
+    CaseCreate,
+    CaseResponse,
+)
 
 router = APIRouter(prefix="/api/v1/cases", tags=["Cases"])
 
@@ -212,3 +219,157 @@ async def add_case_member(
         "user_id": str(body.user_id),
         "case_role": body.case_role,
     }
+
+
+def _note_payload(note: AnalystNote, username: str | None) -> AnalystNoteResponse:
+    return AnalystNoteResponse(
+        note_id=note.note_id,
+        case_id=note.case_id,
+        entity_type=note.entity_type,
+        entity_value=note.entity_value,
+        note_text=note.note_text,
+        is_bookmarked=note.is_bookmarked,
+        author_id=note.author_id,
+        author_username=username,
+        created_at=note.created_at,
+    )
+
+
+@router.get(
+    "/{case_id}/notes",
+    response_model=list[AnalystNoteResponse],
+    summary="List analyst notes and entity bookmarks for a case",
+)
+async def list_case_notes(
+    case_id: uuid.UUID = Path(...),
+    current_user: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> list[AnalystNoteResponse]:
+    result = await db.execute(
+        select(AnalystNote, User.username)
+        .join(User, User.user_id == AnalystNote.author_id)
+        .where(AnalystNote.case_id == case_id)
+        .order_by(AnalystNote.is_bookmarked.desc(), AnalystNote.created_at.desc())
+    )
+    return [_note_payload(note, username) for note, username in result.all()]
+
+
+@router.post(
+    "/{case_id}/notes",
+    response_model=AnalystNoteResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create an analyst note or bookmark (INVESTIGATOR+)",
+)
+async def create_case_note(
+    body: AnalystNoteCreate,
+    case_id: uuid.UUID = Path(...),
+    current_user: User = Depends(require_min_role("INVESTIGATOR")),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> AnalystNoteResponse:
+    note = AnalystNote(
+        case_id=case_id,
+        entity_type=body.entity_type.strip() if body.entity_type else None,
+        entity_value=body.entity_value.strip() if body.entity_value else None,
+        note_text=body.note_text.strip(),
+        is_bookmarked=body.is_bookmarked,
+        author_id=current_user.user_id,
+    )
+    db.add(note)
+    await db.flush()
+    await log_event(
+        db=db,
+        action_type="CASE_NOTE_CREATE",
+        outcome="SUCCESS",
+        actor_id=current_user.user_id,
+        actor_username=current_user.username,
+        actor_role=current_user.role,
+        target_resource=f"/api/v1/cases/{case_id}/notes/{note.note_id}",
+        context={
+            "case_id": str(case_id),
+            "entity_type": note.entity_type,
+            "is_bookmarked": note.is_bookmarked,
+        },
+    )
+    return _note_payload(note, current_user.username)
+
+
+@router.patch(
+    "/{case_id}/notes/{note_id}",
+    response_model=AnalystNoteResponse,
+    summary="Update or toggle bookmark on an analyst note (INVESTIGATOR+)",
+)
+async def update_case_note(
+    body: AnalystNotePatch,
+    case_id: uuid.UUID = Path(...),
+    note_id: uuid.UUID = Path(...),
+    current_user: User = Depends(require_min_role("INVESTIGATOR")),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> AnalystNoteResponse:
+    result = await db.execute(
+        select(AnalystNote, User.username)
+        .join(User, User.user_id == AnalystNote.author_id)
+        .where(AnalystNote.note_id == note_id, AnalystNote.case_id == case_id)
+    )
+    row = result.one_or_none()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found.")
+    note, username = row
+    if body.is_bookmarked is not None:
+        note.is_bookmarked = body.is_bookmarked
+    if body.note_text is not None:
+        note.note_text = body.note_text.strip()
+    await db.flush()
+    await log_event(
+        db=db,
+        action_type="CASE_NOTE_UPDATE",
+        outcome="SUCCESS",
+        actor_id=current_user.user_id,
+        actor_username=current_user.username,
+        actor_role=current_user.role,
+        target_resource=f"/api/v1/cases/{case_id}/notes/{note.note_id}",
+        context={"case_id": str(case_id), "is_bookmarked": note.is_bookmarked},
+    )
+    return _note_payload(note, username)
+
+
+@router.delete(
+    "/{case_id}/notes/{note_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete an analyst note (author or SUPERVISOR+)",
+)
+async def delete_case_note(
+    case_id: uuid.UUID = Path(...),
+    note_id: uuid.UUID = Path(...),
+    current_user: User = Depends(require_min_role("INVESTIGATOR")),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    result = await db.execute(
+        select(AnalystNote).where(
+            AnalystNote.note_id == note_id, AnalystNote.case_id == case_id
+        )
+    )
+    note = result.scalar_one_or_none()
+    if note is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found.")
+    if note.author_id != current_user.user_id and current_user.role not in (
+        "ADMIN",
+        "SUPERVISOR",
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the note author or a supervisor may delete this note.",
+        )
+    await db.delete(note)
+    await log_event(
+        db=db,
+        action_type="CASE_NOTE_DELETE",
+        outcome="SUCCESS",
+        actor_id=current_user.user_id,
+        actor_username=current_user.username,
+        actor_role=current_user.role,
+        target_resource=f"/api/v1/cases/{case_id}/notes/{note_id}",
+        context={"case_id": str(case_id)},
+    )

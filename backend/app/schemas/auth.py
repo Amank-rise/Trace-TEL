@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -117,8 +117,37 @@ class AuditLogResponse(BaseModel):
     prev_entry_hash: str
     entry_hash: str
 
+    @field_validator("client_ip", mode="before")
+    @classmethod
+    def coerce_client_ip(cls, value: Any) -> Optional[str]:
+        return None if value is None else str(value)
+
 
 class AuditVerifyResponse(BaseModel):
     chain_intact: bool
     total_entries: int
     broken_at_seq_id: Optional[int] = None
+
+
+class AnalystNoteCreate(BaseModel):
+    entity_type: Optional[str] = Field(default=None, max_length=50)
+    entity_value: Optional[str] = Field(default=None, max_length=500)
+    note_text: str = Field(..., min_length=1, max_length=5000)
+    is_bookmarked: bool = False
+
+
+class AnalystNotePatch(BaseModel):
+    is_bookmarked: Optional[bool] = None
+    note_text: Optional[str] = Field(default=None, min_length=1, max_length=5000)
+
+
+class AnalystNoteResponse(BaseModel):
+    note_id: uuid.UUID
+    case_id: uuid.UUID
+    entity_type: Optional[str]
+    entity_value: Optional[str]
+    note_text: str
+    is_bookmarked: bool
+    author_id: uuid.UUID
+    author_username: Optional[str] = None
+    created_at: datetime

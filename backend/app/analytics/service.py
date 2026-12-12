@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import combinations
 from pathlib import Path
 from typing import Any
@@ -96,6 +96,13 @@ def _parse_utc(value: Any) -> datetime | None:
     if parsed.tzinfo is None:
         return None
     return parsed.astimezone(timezone.utc)
+
+
+def _optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 def _source_ref(row: dict[str, Any]) -> dict[str, Any]:
@@ -396,11 +403,11 @@ def tower_observations(
             continue
         observations.append(
             {
-                "subscriber_id": row.get("subscriber_id_norm"),
-                "cell_id": row.get("cell_id_norm"),
+                "subscriber_id": _optional_str(row.get("subscriber_id_norm")),
+                "cell_id": _optional_str(row.get("cell_id_norm")),
                 "timestamp_utc": event_time.isoformat() if event_time else None,
-                "event_type": row.get("event_type"),
-                "sector": row.get("sector"),
+                "event_type": _optional_str(row.get("event_type")),
+                "sector": _optional_str(row.get("sector")),
                 "validation_flags": _row_flags(row),
                 "source_ref": _source_ref(row),
                 "interpretation": (
@@ -480,7 +487,8 @@ def generate_candidate_findings(
     ) -> None:
         key = (rule_code, primary_entity, secondary_entity)
         if key in findings:
-            existing_sources = findings[key]["source_refs"]["evidence"]
+            existing_refs = findings[key]["source_refs_json"]
+            existing_sources = existing_refs["evidence"]
             known_sources = {
                 (source["file_id"], source["source_row_num"])
                 for source in existing_sources
@@ -490,6 +498,7 @@ def generate_candidate_findings(
                 if source_key not in known_sources and len(existing_sources) < 100:
                     existing_sources.append(source)
                     known_sources.add(source_key)
+            existing_refs["source_ref_count"] = len(existing_sources)
             return
         if len(findings) >= max_findings:
             raise ValueError(
@@ -664,4 +673,695 @@ def generate_candidate_findings(
         "processed_records": processed_records,
         "invalid_timestamp_rows_excluded": invalid_timestamps,
         "candidate_count": len(findings),
+    }
+
+
+_IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def _row_matches_subscriber(
+    dataset_type: str, row: dict[str, Any], subscriber_id: str | None
+) -> bool:
+    if not subscriber_id:
+        return True
+    if dataset_type == "CDR":
+        return subscriber_id in (row.get("a_party_norm"), row.get("b_party_norm"))
+    return row.get("subscriber_id_norm") == subscriber_id
+
+
+def build_insights(
+    datasets: dict[str, pl.DataFrame],
+    subscriber_id: str | None = None,
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+    gap_hours: float = 12.0,
+    short_call_sec: int = 15,
+) -> dict[str, Any]:
+    """Compute hourly/night activity, call/IPDR breakdowns, silent gaps, and short-call bursts."""
+    hourly = [
+        {
+            "hour_ist": hour,
+            "label": f"{hour:02d}:00",
+            "cdr_count": 0,
+            "ipdr_count": 0,
+            "tower_count": 0,
+            "is_night": hour >= 22 or hour < 6,
+        }
+        for hour in range(24)
+    ]
+    call_types: Counter[str] = Counter()
+    duration_buckets: Counter[str] = Counter(
+        {"<15s": 0, "15-60s": 0, "1-5m": 0, ">5m": 0}
+    )
+    ipdr_protocols: dict[str, dict[str, Any]] = {}
+    activity_points: dict[str, list[tuple[datetime, str, dict[str, Any]]]] = defaultdict(list)
+    short_calls_by_sub: dict[str, list[tuple[datetime, dict[str, Any]]]] = defaultdict(list)
+
+    night_cdr = 0
+    total_cdr = 0
+
+    for row in datasets["CDR"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        if not _row_matches_subscriber("CDR", row, subscriber_id):
+            continue
+        event_time = _parse_utc(row.get("start_time_utc"))
+        if not _in_time_range(event_time, start_utc, end_utc):
+            continue
+        total_cdr += 1
+        ctype = _optional_str(row.get("call_type")) or _optional_str(row.get("direction")) or "CALL"
+        call_types[ctype] += 1
+
+        dur = row.get("duration_sec")
+        if isinstance(dur, (int, float)) and dur >= 0:
+            if dur < short_call_sec:
+                duration_buckets["<15s"] += 1
+            elif dur < 60:
+                duration_buckets["15-60s"] += 1
+            elif dur <= 300:
+                duration_buckets["1-5m"] += 1
+            else:
+                duration_buckets[">5m"] += 1
+
+        if event_time is not None:
+            ist_hour = event_time.astimezone(_IST_TZ).hour
+            hourly[ist_hour]["cdr_count"] += 1
+            if ist_hour >= 22 or ist_hour < 6:
+                night_cdr += 1
+
+            ref = _source_ref(row)
+            a_party = _optional_str(row.get("a_party_norm"))
+            b_party = _optional_str(row.get("b_party_norm"))
+            if subscriber_id:
+                activity_points[subscriber_id].append((event_time, "CDR", ref))
+            else:
+                if a_party:
+                    activity_points[a_party].append((event_time, "CDR", ref))
+                if b_party:
+                    activity_points[b_party].append((event_time, "CDR", ref))
+
+            if isinstance(dur, (int, float)) and 0 <= dur < short_call_sec:
+                target_sub = subscriber_id or a_party
+                if target_sub:
+                    short_calls_by_sub[target_sub].append((event_time, ref))
+
+    for row in datasets["IPDR"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        if not _row_matches_subscriber("IPDR", row, subscriber_id):
+            continue
+        event_time = _parse_utc(row.get("session_start_utc"))
+        if not _in_time_range(event_time, start_utc, end_utc):
+            continue
+        proto = _optional_str(row.get("protocol")) or "UNKNOWN"
+        entry = ipdr_protocols.setdefault(
+            proto,
+            {"protocol": proto, "session_count": 0, "bytes_uplink": 0, "bytes_downlink": 0},
+        )
+        entry["session_count"] += 1
+        up_b = row.get("bytes_uplink")
+        dn_b = row.get("bytes_downlink")
+        if isinstance(up_b, (int, float)) and up_b >= 0:
+            entry["bytes_uplink"] += int(up_b)
+        if isinstance(dn_b, (int, float)) and dn_b >= 0:
+            entry["bytes_downlink"] += int(dn_b)
+
+        if event_time is not None:
+            ist_hour = event_time.astimezone(_IST_TZ).hour
+            hourly[ist_hour]["ipdr_count"] += 1
+            sub = _optional_str(row.get("subscriber_id_norm"))
+            if sub:
+                activity_points[sub].append((event_time, "IPDR", _source_ref(row)))
+
+    for row in datasets["TOWER"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        if not _row_matches_subscriber("TOWER", row, subscriber_id):
+            continue
+        event_time = _parse_utc(row.get("event_time_utc"))
+        if not _in_time_range(event_time, start_utc, end_utc):
+            continue
+        if event_time is not None:
+            ist_hour = event_time.astimezone(_IST_TZ).hour
+            hourly[ist_hour]["tower_count"] += 1
+            sub = _optional_str(row.get("subscriber_id_norm"))
+            if sub:
+                activity_points[sub].append((event_time, "TOWER", _source_ref(row)))
+
+    # Silent-period / blackout gaps (>= gap_hours)
+    silent_periods: list[dict[str, Any]] = []
+    min_gap_seconds = max(1.0, gap_hours) * 3600.0
+    candidate_subs = (
+        [subscriber_id]
+        if subscriber_id and subscriber_id in activity_points
+        else [
+            sub
+            for sub, _pts in sorted(
+                activity_points.items(), key=lambda kv: -len(kv[1])
+            )[:10]
+        ]
+    )
+    for sub in candidate_subs:
+        pts = sorted(activity_points[sub], key=lambda item: item[0])
+        for prev_pt, next_pt in zip(pts, pts[1:]):
+            gap_sec = (next_pt[0] - prev_pt[0]).total_seconds()
+            if gap_sec >= min_gap_seconds:
+                silent_periods.append(
+                    {
+                        "subscriber_id": sub,
+                        "start_utc": prev_pt[0].isoformat(),
+                        "end_utc": next_pt[0].isoformat(),
+                        "duration_hours": round(gap_sec / 3600.0, 2),
+                        "before_dataset": prev_pt[1],
+                        "after_dataset": next_pt[1],
+                        "before_ref": prev_pt[2],
+                        "after_ref": next_pt[2],
+                    }
+                )
+    silent_periods.sort(key=lambda item: -item["duration_hours"])
+
+    # Repeated short-duration call bursts (>= 3 calls < short_call_sec within 30 min)
+    short_duration_bursts: list[dict[str, Any]] = []
+    for sub, items in short_calls_by_sub.items():
+        items.sort(key=lambda item: item[0])
+        idx = 0
+        while idx < len(items):
+            window_end = items[idx][0] + timedelta(minutes=30)
+            cluster = [items[idx]]
+            j = idx + 1
+            while j < len(items) and items[j][0] <= window_end:
+                cluster.append(items[j])
+                j += 1
+            if len(cluster) >= 3:
+                short_duration_bursts.append(
+                    {
+                        "subscriber_id": sub,
+                        "call_count": len(cluster),
+                        "window_start_utc": cluster[0][0].isoformat(),
+                        "window_end_utc": cluster[-1][0].isoformat(),
+                        "source_refs": [ref for _, ref in cluster[:25]],
+                    }
+                )
+                idx = j
+            else:
+                idx += 1
+    short_duration_bursts.sort(key=lambda item: -item["call_count"])
+
+    return {
+        "subscriber_id": subscriber_id,
+        "hourly_activity": hourly,
+        "night_activity": {
+            "night_cdr_count": night_cdr,
+            "total_cdr_count": total_cdr,
+            "night_share_pct": round((night_cdr / total_cdr) * 100.0, 1) if total_cdr else 0.0,
+            "window_label": "22:00–06:00 IST",
+        },
+        "call_types": [
+            {"call_type": key, "count": value}
+            for key, value in call_types.most_common()
+        ],
+        "duration_buckets": [
+            {"bucket": key, "count": duration_buckets[key]}
+            for key in ("<15s", "15-60s", "1-5m", ">5m")
+        ],
+        "ipdr_protocols": sorted(
+            ipdr_protocols.values(), key=lambda item: -item["session_count"]
+        ),
+        "silent_periods": silent_periods[:25],
+        "short_duration_bursts": short_duration_bursts[:25],
+        "limitations": [
+            "Hourly activity uses Asia/Kolkata (IST, UTC+05:30) for local day/night context.",
+            "A silent period indicates absence of imported records only; it may reflect device power-off, network gap, or a different SIM.",
+        ],
+    }
+
+
+def build_link_graph(
+    datasets: dict[str, pl.DataFrame],
+    subscriber_id: str | None = None,
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+    sim_swap_imeis: set[str] | None = None,
+    max_nodes: int = 80,
+) -> dict[str, Any]:
+    """Build a bounded multi-entity communication, device, tower, and IP link graph."""
+    edge_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
+    node_meta: dict[str, dict[str, Any]] = {}
+    node_scores: Counter[str] = Counter()
+    alert_imeis = sim_swap_imeis or set()
+
+    def register_node(node_id: str, label: str, kind: str, alert: bool = False) -> None:
+        if node_id not in node_meta:
+            node_meta[node_id] = {
+                "id": node_id,
+                "label": label,
+                "kind": kind,
+                "alert": alert,
+                "degree": 0,
+            }
+        elif alert:
+            node_meta[node_id]["alert"] = True
+
+    def register_edge(
+        source: str,
+        target: str,
+        kind: str,
+        ref: dict[str, Any],
+        duration: float = 0.0,
+        alert: bool = False,
+    ) -> None:
+        key = (source, target, kind)
+        entry = edge_agg.get(key)
+        if entry is None:
+            entry = {
+                "id": f"{kind}:{source}->{target}",
+                "source": source,
+                "target": target,
+                "kind": kind,
+                "weight": 0,
+                "total_duration_sec": 0.0,
+                "alert": alert,
+                "source_refs": [],
+            }
+            edge_agg[key] = entry
+        entry["weight"] += 1
+        entry["total_duration_sec"] += max(0.0, duration)
+        if alert:
+            entry["alert"] = True
+        if len(entry["source_refs"]) < 25:
+            entry["source_refs"].append(ref)
+        node_scores[source] += 1
+        node_scores[target] += 1
+
+    # Detect multi-subscriber IMEIs automatically from filtered CDRs
+    imei_subs: dict[str, set[str]] = defaultdict(set)
+    cdr_filtered: list[dict[str, Any]] = []
+    for row in datasets["CDR"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        if not _row_matches_subscriber("CDR", row, subscriber_id):
+            continue
+        if not _in_time_range(_parse_utc(row.get("start_time_utc")), start_utc, end_utc):
+            continue
+        cdr_filtered.append(row)
+        a_party = _optional_str(row.get("a_party_norm"))
+        imei = _optional_str(row.get("imei_norm"))
+        if a_party and imei:
+            imei_subs[imei].add(a_party)
+
+    for imei, subs in imei_subs.items():
+        if len(subs) >= 2:
+            alert_imeis.add(imei)
+
+    for row in cdr_filtered:
+        a_party = _optional_str(row.get("a_party_norm"))
+        b_party = _optional_str(row.get("b_party_norm"))
+        imei = _optional_str(row.get("imei_norm"))
+        cell = _optional_str(row.get("first_cell_id_norm"))
+        dur = row.get("duration_sec")
+        dur_val = float(dur) if isinstance(dur, (int, float)) and dur >= 0 else 0.0
+        ref = _source_ref(row)
+
+        if a_party and b_party:
+            src_id = f"SUB:{a_party}"
+            dst_id = f"SUB:{b_party}"
+            register_node(src_id, a_party, "SUBSCRIBER", alert=(a_party == subscriber_id))
+            register_node(dst_id, b_party, "SUBSCRIBER", alert=(b_party == subscriber_id))
+            register_edge(src_id, dst_id, "CALL", ref, duration=dur_val)
+        if a_party and imei:
+            src_id = f"SUB:{a_party}"
+            imei_id = f"IMEI:{imei}"
+            is_alert = imei in alert_imeis
+            register_node(src_id, a_party, "SUBSCRIBER")
+            register_node(imei_id, f"IMEI {imei[-6:]}", "IMEI", alert=is_alert)
+            register_edge(src_id, imei_id, "USES_IMEI", ref, alert=is_alert)
+        if a_party and cell:
+            src_id = f"SUB:{a_party}"
+            cell_id = f"CELL:{cell}"
+            register_node(src_id, a_party, "SUBSCRIBER")
+            register_node(cell_id, cell, "CELL")
+            register_edge(src_id, cell_id, "OBSERVED_AT_CELL", ref)
+
+    for row in datasets["TOWER"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        if not _row_matches_subscriber("TOWER", row, subscriber_id):
+            continue
+        if not _in_time_range(_parse_utc(row.get("event_time_utc")), start_utc, end_utc):
+            continue
+        sub = _optional_str(row.get("subscriber_id_norm"))
+        cell = _optional_str(row.get("cell_id_norm"))
+        if sub and cell:
+            sub_id = f"SUB:{sub}"
+            cell_id = f"CELL:{cell}"
+            register_node(sub_id, sub, "SUBSCRIBER", alert=(sub == subscriber_id))
+            register_node(cell_id, cell, "CELL")
+            register_edge(sub_id, cell_id, "OBSERVED_AT_CELL", _source_ref(row))
+
+    for row in datasets["IPDR"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        if not _row_matches_subscriber("IPDR", row, subscriber_id):
+            continue
+        if not _in_time_range(_parse_utc(row.get("session_start_utc")), start_utc, end_utc):
+            continue
+        sub = _optional_str(row.get("subscriber_id_norm"))
+        dst_ip = _optional_str(row.get("dst_ip"))
+        if sub and dst_ip and "INVALID_IP_ADDRESS" not in _row_flags(row):
+            sub_id = f"SUB:{sub}"
+            ip_id = f"IP:{dst_ip}"
+            register_node(sub_id, sub, "SUBSCRIBER", alert=(sub == subscriber_id))
+            register_node(ip_id, dst_ip, "IP")
+            register_edge(sub_id, ip_id, "IP_SESSION", _source_ref(row))
+
+    # Bound graph size by keeping highest-degree / alert / focal nodes
+    pinned = set()
+    if subscriber_id and f"SUB:{subscriber_id}" in node_meta:
+        pinned.add(f"SUB:{subscriber_id}")
+    for nid, meta in node_meta.items():
+        if meta["alert"]:
+            pinned.add(nid)
+
+    ranked_nodes = [
+        nid
+        for nid, _score in sorted(
+            node_scores.items(),
+            key=lambda kv: (-(1 if kv[0] in pinned else 0), -kv[1], kv[0]),
+        )
+    ]
+    kept_ids = set(ranked_nodes[:max_nodes])
+
+    kept_edges = []
+    degree_counter: Counter[str] = Counter()
+    for edge in edge_agg.values():
+        if edge["source"] in kept_ids and edge["target"] in kept_ids:
+            label = (
+                f"{edge['weight']} calls"
+                if edge["kind"] == "CALL"
+                else f"{edge['weight']}x"
+            )
+            kept_edges.append({**edge, "label": label})
+            degree_counter[edge["source"]] += 1
+            degree_counter[edge["target"]] += 1
+
+    kept_nodes = []
+    for nid in ranked_nodes[:max_nodes]:
+        if degree_counter[nid] > 0:
+            meta = dict(node_meta[nid])
+            meta["degree"] = degree_counter[nid]
+            kept_nodes.append(meta)
+
+    return {
+        "subscriber_id": subscriber_id,
+        "total_nodes": len(node_meta),
+        "truncated": len(node_meta) > max_nodes,
+        "nodes": kept_nodes,
+        "edges": kept_edges,
+        "limitations": [
+            "Graph edges reflect imported record associations only and do not establish personal identity or intent.",
+            f"Showing up to {max_nodes} highest-activity entities when the case graph is larger.",
+        ],
+    }
+
+
+def compare_subscribers(
+    datasets: dict[str, pl.DataFrame],
+    subscribers: list[str],
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Compare 2-5 subscribers for shared contacts, shared cell towers, and shared IMEIs."""
+    clean_subs = list(dict.fromkeys(sub.strip() for sub in subscribers if sub.strip()))
+    target_set = set(clean_subs)
+
+    per_sub: dict[str, dict[str, Any]] = {
+        sub: {
+            "subscriber_id": sub,
+            "cdr_count": 0,
+            "ipdr_count": 0,
+            "tower_count": 0,
+            "contacts": set(),
+            "cells": set(),
+            "imeis": set(),
+        }
+        for sub in clean_subs
+    }
+    contact_refs: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    cell_events: dict[str, dict[str, list[tuple[datetime | None, dict[str, Any]]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    imei_refs: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+
+    for row in datasets["CDR"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        event_time = _parse_utc(row.get("start_time_utc"))
+        if not _in_time_range(event_time, start_utc, end_utc):
+            continue
+        a_party = _optional_str(row.get("a_party_norm"))
+        b_party = _optional_str(row.get("b_party_norm"))
+        imei = _optional_str(row.get("imei_norm"))
+        ref = _source_ref(row)
+
+        for sub in (a_party, b_party):
+            if sub not in target_set:
+                continue
+            per_sub[sub]["cdr_count"] += 1
+            other = b_party if sub == a_party else a_party
+            if other and other != sub:
+                per_sub[sub]["contacts"].add(other)
+                contact_refs[other][sub].append(ref)
+            if sub == a_party and imei:
+                per_sub[sub]["imeis"].add(imei)
+                imei_refs[imei][sub].append(ref)
+            for cell_col in ("first_cell_id_norm", "last_cell_id_norm"):
+                cell = _optional_str(row.get(cell_col))
+                if cell and sub == a_party:
+                    per_sub[sub]["cells"].add(cell)
+                    cell_events[cell][sub].append((event_time, ref))
+
+    for row in datasets["IPDR"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        sub = _optional_str(row.get("subscriber_id_norm"))
+        if sub not in target_set:
+            continue
+        if not _in_time_range(_parse_utc(row.get("session_start_utc")), start_utc, end_utc):
+            continue
+        per_sub[sub]["ipdr_count"] += 1
+        imei = _optional_str(row.get("imei_norm"))
+        if imei:
+            per_sub[sub]["imeis"].add(imei)
+            imei_refs[imei][sub].append(_source_ref(row))
+
+    for row in datasets["TOWER"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        sub = _optional_str(row.get("subscriber_id_norm"))
+        if sub not in target_set:
+            continue
+        event_time = _parse_utc(row.get("event_time_utc"))
+        if not _in_time_range(event_time, start_utc, end_utc):
+            continue
+        per_sub[sub]["tower_count"] += 1
+        cell = _optional_str(row.get("cell_id_norm"))
+        if cell:
+            per_sub[sub]["cells"].add(cell)
+            cell_events[cell][sub].append((event_time, _source_ref(row)))
+
+    shared_contacts = []
+    for contact, by_sub in contact_refs.items():
+        if len(by_sub) >= 2:
+            shared_contacts.append(
+                {
+                    "contact": contact,
+                    "subscriber_counts": {sub: len(refs) for sub, refs in sorted(by_sub.items())},
+                    "source_refs": [
+                        ref for refs in by_sub.values() for ref in refs[:25]
+                    ][:100],
+                }
+            )
+    shared_contacts.sort(key=lambda item: (-len(item["subscriber_counts"]), item["contact"]))
+
+    shared_cells = []
+    for cell, by_sub in cell_events.items():
+        if len(by_sub) >= 2:
+            min_delta: int | None = None
+            sub_keys = sorted(by_sub)
+            for s1, s2 in combinations(sub_keys, 2):
+                for t1, _ in by_sub[s1]:
+                    if t1 is None:
+                        continue
+                    for t2, _ in by_sub[s2]:
+                        if t2 is None:
+                            continue
+                        delta = abs(int((t1 - t2).total_seconds()))
+                        if min_delta is None or delta < min_delta:
+                            min_delta = delta
+            shared_cells.append(
+                {
+                    "cell_id": cell,
+                    "subscriber_counts": {sub: len(evts) for sub, evts in sorted(by_sub.items())},
+                    "min_time_delta_sec": min_delta,
+                    "source_refs": [
+                        ref for evts in by_sub.values() for _, ref in evts[:25]
+                    ][:100],
+                }
+            )
+    shared_cells.sort(
+        key=lambda item: (
+            item["min_time_delta_sec"] is None,
+            item["min_time_delta_sec"] if item["min_time_delta_sec"] is not None else 0,
+            item["cell_id"],
+        )
+    )
+
+    shared_imeis = []
+    for imei, by_sub in imei_refs.items():
+        if len(by_sub) >= 2:
+            shared_imeis.append(
+                {
+                    "imei": imei,
+                    "subscriber_counts": {sub: len(refs) for sub, refs in sorted(by_sub.items())},
+                    "source_refs": [
+                        ref for refs in by_sub.values() for ref in refs[:25]
+                    ][:100],
+                }
+            )
+
+    summary_rows = [
+        {
+            "subscriber_id": sub,
+            "cdr_count": data["cdr_count"],
+            "ipdr_count": data["ipdr_count"],
+            "tower_count": data["tower_count"],
+            "unique_contacts": len(data["contacts"]),
+            "unique_cells": len(data["cells"]),
+            "imeis": sorted(data["imeis"]),
+        }
+        for sub, data in per_sub.items()
+    ]
+
+    return {
+        "subscribers": clean_subs,
+        "per_subscriber": summary_rows,
+        "shared_contacts": shared_contacts[:100],
+        "shared_cells": shared_cells[:100],
+        "shared_imeis": shared_imeis[:50],
+        "limitations": [
+            "Shared contacts or shared tower sightings are investigative leads only and do not establish coordination or physical co-presence.",
+        ],
+    }
+
+
+def build_trajectory(
+    datasets: dict[str, pl.DataFrame],
+    cell_sites: list[dict[str, Any]],
+    subscriber_id: str | None = None,
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+    limit: int = 500,
+) -> dict[str, Any]:
+    """Combine tower/CDR cell events with case-linked cell-site reference coordinates."""
+    site_map = {
+        site["cell_id_norm"]: site
+        for site in cell_sites
+        if site.get("cell_id_norm")
+        and site.get("latitude") is not None
+        and site.get("longitude") is not None
+    }
+    points: list[dict[str, Any]] = []
+    unmapped: set[str] = set()
+
+    def add_point(
+        dataset_type: str,
+        sub: str | None,
+        cell: str | None,
+        event_time: datetime | None,
+        event_type: str | None,
+        ref: dict[str, Any],
+    ) -> None:
+        if not cell:
+            return
+        site = site_map.get(cell)
+        if site is None:
+            unmapped.add(cell)
+            return
+        points.append(
+            {
+                "dataset_type": dataset_type,
+                "subscriber_id": sub,
+                "cell_id": cell,
+                "timestamp_utc": event_time.isoformat() if event_time else None,
+                "event_type": event_type or dataset_type,
+                "latitude": site["latitude"],
+                "longitude": site["longitude"],
+                "azimuth_deg": site.get("azimuth_deg"),
+                "beamwidth_deg": site.get("beamwidth_deg", 120),
+                "estimated_range_m": site.get("estimated_range_m", 1500),
+                "operator": site.get("operator"),
+                "site_address": site.get("site_address"),
+                "verification_status": site.get("verification_status", "UNVERIFIED"),
+                "source_ref": ref,
+            }
+        )
+
+    for row in datasets["TOWER"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        if not _row_matches_subscriber("TOWER", row, subscriber_id):
+            continue
+        event_time = _parse_utc(row.get("event_time_utc"))
+        if not _in_time_range(event_time, start_utc, end_utc):
+            continue
+        add_point(
+            "TOWER",
+            _optional_str(row.get("subscriber_id_norm")),
+            _optional_str(row.get("cell_id_norm")),
+            event_time,
+            _optional_str(row.get("event_type")),
+            _source_ref(row),
+        )
+
+    for row in datasets["CDR"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        a_party = _optional_str(row.get("a_party_norm"))
+        if subscriber_id and a_party != subscriber_id:
+            continue
+        event_time = _parse_utc(row.get("start_time_utc"))
+        if not _in_time_range(event_time, start_utc, end_utc):
+            continue
+        add_point(
+            "CDR",
+            a_party,
+            _optional_str(row.get("first_cell_id_norm")),
+            event_time,
+            _optional_str(row.get("call_type")) or "CDR_CELL",
+            _source_ref(row),
+        )
+
+    points.sort(
+        key=lambda item: (
+            item["timestamp_utc"] is None,
+            item["timestamp_utc"] or "",
+            str(item["source_ref"]["file_id"]),
+            item["source_ref"]["source_row_num"] or 0,
+        )
+    )
+    total_matching = len(points)
+    return {
+        "subscriber_id": subscriber_id,
+        "cell_sites": list(site_map.values()),
+        "total_matching": total_matching,
+        "points": points[:limit],
+        "unmapped_cell_ids": sorted(unmapped)[:100],
+        "limitations": [
+            "Cell-site coordinates represent tower/sector coverage estimates, NOT precise device GPS locations.",
+            "Signal handovers, terrain, and network load can cause a device to connect to non-closest towers.",
+        ],
     }

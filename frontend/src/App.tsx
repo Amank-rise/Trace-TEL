@@ -1,12 +1,50 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type DragEvent, type FormEvent, type ReactNode } from 'react';
 import {
   Link,
   Navigate,
   Route,
   Routes,
+  useLocation,
   useNavigate,
   useParams,
+  useSearchParams,
 } from 'react-router-dom';
+import {
+  Activity,
+  ArrowLeft,
+  ArrowRight,
+  BarChart3,
+  BookmarkCheck,
+  CheckCircle2,
+  Clock,
+  Database,
+  Download,
+  Eye,
+  EyeOff,
+  FileCheck2,
+  FileSpreadsheet,
+  FolderKanban,
+  FolderPlus,
+  GitCompare,
+  GitCompareArrows,
+  Globe,
+  Loader2,
+  Lock,
+  LogOut,
+  MapPin,
+  Menu,
+  Moon,
+  Network,
+  Phone,
+  Radio,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Sun,
+  UploadCloud,
+  X,
+} from 'lucide-react';
 import {
   apiClient,
   errorMessage,
@@ -15,6 +53,7 @@ import {
   type CellSitePage,
   type ColumnMapping,
   type CorrelationFinding,
+  type DemoGenerateResult,
   type EvidenceFile,
   type FindingsPage,
   type MappingPreview,
@@ -27,37 +66,64 @@ import {
   type TowerObservationsResult,
   type UserProfile,
 } from './lib/api';
+import {
+  cardClass,
+  compactSecondaryButton,
+  dangerAlertClass,
+  heroCardClass,
+  infoAlertClass,
+  inputClass,
+  primaryButton,
+  secondaryButton,
+  shellClass,
+  subCardClass,
+  tableBodyRowClass,
+  tableHeadRowClass,
+  tableWrapClass,
+} from './lib/ui';
+import { AnalyticsCharts } from './components/AnalyticsCharts';
+import { AuditLogPage } from './components/AuditLogPage';
+import { CaseNotesPanel } from './components/CaseNotesPanel';
+import { CellSiteMapPanel } from './components/CellSiteMapPanel';
+import { CompareSubscribersPanel } from './components/CompareSubscribersPanel';
+import { NetworkGraphPanel } from './components/NetworkGraphPanel';
 
-const shellClass = 'mx-auto w-full max-w-7xl px-4 py-8';
-const cardClass =
-  'rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-700 dark:bg-slate-800';
-const inputClass =
-  'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100';
-const primaryButton =
-  'rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50';
-const secondaryButton =
-  'rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-700';
+type CaseTab = 'evidence' | 'analytics' | 'findings' | 'notes' | 'reports';
+type AnalyticsView =
+  | 'summary'
+  | 'charts'
+  | 'graph'
+  | 'map'
+  | 'compare'
+  | 'timeline'
+  | 'cdr'
+  | 'ipdr'
+  | 'tower';
+
+const FINDING_BADGE: Record<string, string> = {
+  RELEVANT: 'bg-emerald-500/15 text-emerald-700 border-emerald-500/35 dark:text-emerald-300',
+  REQUIRES_VERIFICATION: 'bg-indigo-500/15 text-indigo-700 border-indigo-500/35 dark:text-indigo-300',
+  NOT_RELEVANT: 'bg-slate-500/15 text-slate-600 border-slate-500/35 dark:text-slate-400',
+  UNVERIFIED: 'bg-amber-500/15 text-amber-800 border-amber-500/35 dark:text-amber-200',
+};
+
+const DATASET_BADGE: Record<string, string> = {
+  CDR: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300',
+  IPDR: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+  TOWER: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
+  CELL_SITE: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+};
+
+const QUICK_TEST_ENTITIES = [
+  { label: 'Suspect A', value: '+919876543210' },
+  { label: 'Burner SIM', value: '+919988776655' },
+  { label: 'Accomplice', value: '+919871234567' },
+];
 
 function Message({ children, kind = 'error' }: { children: ReactNode; kind?: 'error' | 'info' }) {
   return (
-    <div
-      role={kind === 'error' ? 'alert' : 'status'}
-      className={`rounded-lg border px-3 py-2 text-sm ${
-        kind === 'error'
-          ? 'border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200'
-          : 'border-blue-200 bg-blue-50 text-blue-900 dark:border-blue-800 dark:bg-blue-950 dark:text-blue-200'
-      }`}
-    >
+    <div role={kind === 'error' ? 'alert' : 'status'} className={kind === 'error' ? dangerAlertClass : infoAlertClass}>
       {children}
-    </div>
-  );
-}
-
-function PageTitle({ title, subtitle }: { title: string; subtitle?: string }) {
-  return (
-    <div className="mb-6">
-      <h1 className="text-2xl font-bold">{title}</h1>
-      {subtitle && <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">{subtitle}</p>}
     </div>
   );
 }
@@ -88,8 +154,10 @@ function exportCsv(filename: string, headers: string[], rows: unknown[][]) {
 }
 
 function LoginPage({ onLogin }: { onLogin: (profile: UserProfile) => void }) {
+  const navigate = useNavigate();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -102,6 +170,7 @@ function LoginPage({ onLogin }: { onLogin: (profile: UserProfile) => void }) {
       const { data } = await apiClient.get<UserProfile>('/users/me');
       setPassword('');
       onLogin(data);
+      navigate('/cases', { replace: true });
     } catch (requestError) {
       setError(errorMessage(requestError));
     } finally {
@@ -110,69 +179,391 @@ function LoginPage({ onLogin }: { onLogin: (profile: UserProfile) => void }) {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-slate-950 px-4">
-      <div className="w-full max-w-md">
-        <div className="mb-7 text-center">
-          <div className="mb-5 inline-flex rounded-full border border-emerald-500/40 bg-emerald-950 px-3 py-1 text-xs font-bold tracking-widest text-emerald-300">
-            AIR-GAPPED LOCAL MODE
+    <div className="tt-auth-bg grid min-h-screen lg:grid-cols-[1.15fr_1fr]">
+      {/* Left Tactical Visual Briefing */}
+      <div className="relative hidden flex-col justify-between overflow-hidden border-r border-cyan-500/15 p-10 text-slate-200 lg:flex">
+        <div className="flex items-center gap-3">
+          <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/40 bg-cyan-500/10 text-cyan-300">
+            <Radio className="h-5 w-5" />
+          </span>
+          <div>
+            <div className="text-lg font-black tracking-wider text-white">TRACE-TEL</div>
+            <div className="font-mono text-[11px] tracking-widest text-cyan-400">TELECOM FORENSIC WORKBENCH</div>
           </div>
-          <h1 className="text-3xl font-black tracking-tight text-white">TRACE-TEL</h1>
-          <p className="mt-2 text-sm text-slate-400">Forensic Analysis Platform</p>
         </div>
-        <form onSubmit={submit} className={`${cardClass} space-y-4 border-slate-700 bg-slate-900`}>
-          <h2 className="text-lg font-semibold text-white">Sign in</h2>
-          {error && <Message>{error}</Message>}
-          <label className="block text-sm text-slate-300">
-            Username
-            <input
-              className={`${inputClass} mt-1`}
-              autoComplete="username"
-              required
-              value={username}
-              onChange={(event) => setUsername(event.target.value)}
-            />
-          </label>
-          <label className="block text-sm text-slate-300">
-            Password
-            <input
-              className={`${inputClass} mt-1`}
-              type="password"
-              autoComplete="current-password"
-              required
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-            />
-          </label>
-          <button className={`${primaryButton} w-full`} disabled={busy}>
-            {busy ? 'Signing in…' : 'Sign in'}
-          </button>
-          <p className="text-center text-xs text-slate-500">
-            Authentication uses HttpOnly cookies. Login attempts are audit logged.
-          </p>
-        </form>
+
+        {/* Custom Inline SVG Signal-Radar Graphic (100% air-gapped) */}
+        <div className="my-auto flex flex-col items-center justify-center py-8">
+          <div className="relative h-72 w-72">
+            <svg viewBox="0 0 280 280" className="h-full w-full" aria-hidden="true">
+              <defs>
+                <radialGradient id="radarGlow" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.22" />
+                  <stop offset="100%" stopColor="#020611" stopOpacity="0" />
+                </radialGradient>
+                <linearGradient id="sweepGrad" x1="50%" y1="50%" x2="100%" y2="20%">
+                  <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.45" />
+                  <stop offset="100%" stopColor="#22d3ee" stopOpacity="0" />
+                </linearGradient>
+              </defs>
+              <circle cx="140" cy="140" r="130" fill="url(#radarGlow)" />
+              <circle cx="140" cy="140" r="122" fill="none" stroke="#164e63" strokeWidth="1" strokeDasharray="4 4" />
+              <circle cx="140" cy="140" r="88" fill="none" stroke="#155e75" strokeWidth="1" />
+              <circle cx="140" cy="140" r="52" fill="none" stroke="#0891b2" strokeWidth="1" strokeDasharray="2 3" />
+              <line x1="18" y1="140" x2="262" y2="140" stroke="#0e7490" strokeOpacity="0.4" strokeWidth="1" />
+              <line x1="140" y1="18" x2="140" y2="262" stroke="#0e7490" strokeOpacity="0.4" strokeWidth="1" />
+
+              <g className="tt-radar-sweep">
+                <path d="M140,140 L140,18 A122,122 0 0,1 246,79 Z" fill="url(#sweepGrad)" />
+                <line x1="140" y1="140" x2="140" y2="18" stroke="#22d3ee" strokeWidth="1.5" />
+              </g>
+
+              {/* Signal links */}
+              <line x1="140" y1="140" x2="78" y2="80" stroke="#38bdf8" strokeOpacity="0.65" strokeWidth="1.2" strokeDasharray="3 3" />
+              <line x1="140" y1="140" x2="210" y2="102" stroke="#10b981" strokeOpacity="0.65" strokeWidth="1.2" strokeDasharray="3 3" />
+              <line x1="140" y1="140" x2="102" y2="205" stroke="#a78bfa" strokeOpacity="0.65" strokeWidth="1.2" strokeDasharray="3 3" />
+              <line x1="140" y1="140" x2="195" y2="198" stroke="#f59e0b" strokeOpacity="0.7" strokeWidth="1.2" />
+
+              {/* Center core + satellite nodes with beacon ripples */}
+              <circle cx="140" cy="140" r="10" fill="none" stroke="#22d3ee" strokeWidth="1.5" className="tt-beacon" />
+              <circle cx="140" cy="140" r="7" fill="#22d3ee" />
+              <circle cx="78" cy="80" r="7" fill="none" stroke="#38bdf8" strokeWidth="1.2" className="tt-beacon" />
+              <circle cx="78" cy="80" r="5" fill="#38bdf8" />
+              <circle cx="210" cy="102" r="7" fill="none" stroke="#10b981" strokeWidth="1.2" className="tt-beacon" style={{ animationDelay: '0.6s' }} />
+              <circle cx="210" cy="102" r="5" fill="#10b981" />
+              <circle cx="102" cy="205" r="7" fill="none" stroke="#a78bfa" strokeWidth="1.2" className="tt-beacon" style={{ animationDelay: '1.2s' }} />
+              <circle cx="102" cy="205" r="5" fill="#a78bfa" />
+              <circle cx="195" cy="198" r="7" fill="none" stroke="#f59e0b" strokeWidth="1.2" className="tt-beacon" style={{ animationDelay: '1.8s' }} />
+              <circle cx="195" cy="198" r="5" fill="#f59e0b" />
+            </svg>
+          </div>
+
+          <div className="mt-4 max-w-md text-center">
+            <h1 className="text-2xl font-bold tracking-tight text-white">
+              Unified CDR, IPDR &amp; Tower Dump Analysis
+            </h1>
+            <p className="mt-2 text-sm leading-relaxed text-slate-400">
+              Ingest multi-operator telecom records, map cell-site trajectories offline, uncover cross-dataset links, and export tamper-checked case dossiers.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 gap-3 text-xs">
+          {[
+            ['Evidence Vault', 'Immutable SHA-256'],
+            ['Analytics Engine', 'Polars + DuckDB'],
+            ['Deployment', '100% Air-Gapped'],
+          ].map(([k, v]) => (
+            <div key={k} className="rounded-lg border border-cyan-500/20 bg-slate-900/60 p-3">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-cyan-400">{k}</div>
+              <div className="mt-1 font-semibold text-white">{v}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Right Sign-in Terminal */}
+      <div className="flex items-center justify-center px-6 py-12">
+        <div className="tt-enter w-full max-w-md space-y-6">
+          <div className="text-center lg:text-left">
+            <span className="inline-flex items-center gap-2 rounded-full border border-emerald-500/40 bg-emerald-950/70 px-3 py-1 text-[11px] font-bold tracking-widest text-emerald-300">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+              AIR-GAPPED LOCAL MODE
+            </span>
+            <h2 className="mt-4 text-2xl font-bold tracking-tight text-white">Investigator Terminal</h2>
+            <p className="mt-1 text-sm text-slate-400">Authenticate to access assigned investigation cases.</p>
+          </div>
+
+          <form
+            onSubmit={submit}
+            className="tt-brackets space-y-4 rounded-xl border border-cyan-500/25 bg-[#07101f]/90 p-6 shadow-2xl backdrop-blur-xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <span className="font-mono text-xs uppercase tracking-wider text-cyan-300">Session Access</span>
+              <Lock className="h-4 w-4 text-cyan-400" />
+            </div>
+            {error && <Message>{error}</Message>}
+            <label className="block text-xs font-medium text-slate-300">
+              Username
+              <input
+                className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#040914] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-500/25"
+                autoComplete="username"
+                required
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+              />
+            </label>
+            <label className="block text-xs font-medium text-slate-300">
+              Password
+              <div className="relative mt-1.5">
+                <input
+                  className="w-full rounded-lg border border-slate-700 bg-[#040914] py-2.5 pl-3.5 pr-10 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-500/25"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-400 transition-colors hover:text-cyan-300"
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </label>
+            <button className={`${primaryButton} w-full py-2.5`} disabled={busy}>
+              {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+              {busy ? 'Authenticating…' : 'Sign in'}
+            </button>
+            <p className="text-center font-mono text-[11px] text-slate-500">
+              HttpOnly JWT · RBAC · SHA-256 Hash-Chained Audit
+            </p>
+          </form>
+        </div>
       </div>
     </div>
   );
 }
 
-function AppHeader({
+function SidebarNav({
   profile,
-  onLogout,
+  open,
+  onClose,
 }: {
   profile: UserProfile;
-  onLogout: () => void;
+  open: boolean;
+  onClose: () => void;
 }) {
-  return (
-    <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-700 dark:bg-slate-900/95">
-      <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-4 px-4">
-        <Link to="/cases" className="font-black tracking-tight text-blue-700 dark:text-blue-300">
-          TRACE-TEL <span className="ml-2 text-[10px] tracking-widest text-emerald-700 dark:text-emerald-400">LOCAL</span>
-        </Link>
-        <div className="flex items-center gap-3 text-sm">
-          <span className="hidden text-slate-500 sm:inline">
-            {profile.full_name || profile.username} · {profile.role}
+  const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const caseMatch = location.pathname.match(/^\/cases\/([^/]+)$/);
+  const activeCaseId = caseMatch ? caseMatch[1] : null;
+  const activeTab = (searchParams.get('tab') as CaseTab) || 'evidence';
+  const activeView = (searchParams.get('view') as AnalyticsView) || 'summary';
+
+  const navItemClass = (isActive: boolean) =>
+    `flex items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
+      isActive
+        ? 'border-l-2 border-cyan-400 bg-cyan-500/15 text-cyan-700 dark:text-cyan-200'
+        : 'text-slate-600 hover:bg-slate-200/60 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
+    }`;
+
+  const content = (
+    <div className="flex h-full flex-col justify-between p-4">
+      <div className="space-y-6">
+        <Link to="/cases" onClick={onClose} className="flex items-center gap-2.5 px-1">
+          <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-cyan-500/30 bg-gradient-to-br from-cyan-600 to-sky-700 text-white shadow-sm">
+            <Radio className="h-4 w-4" />
           </span>
-          <button className={secondaryButton} onClick={onLogout}>Sign out</button>
+          <span className="leading-none">
+            <span className="block text-sm font-black tracking-wider text-slate-900 dark:text-white">
+              TRACE-TEL
+            </span>
+            <span className="mt-1 flex items-center gap-1 font-mono text-[10px] tracking-widest text-emerald-600 dark:text-emerald-400">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+              LOCAL CORE
+            </span>
+          </span>
+        </Link>
+
+        <div>
+          <div className="mb-2 px-3 font-mono text-[10px] font-semibold uppercase tracking-widest text-slate-400">
+            Command
+          </div>
+          <nav className="space-y-1">
+            <Link to="/cases" onClick={onClose} className={navItemClass(location.pathname === '/cases')}>
+              <FolderKanban className="h-4 w-4" />
+              Investigation Cases
+            </Link>
+            {(profile.role === 'ADMIN' || profile.role === 'AUDITOR') && (
+              <Link to="/audit" onClick={onClose} className={navItemClass(location.pathname === '/audit')}>
+                <ShieldCheck className="h-4 w-4" />
+                Audit Chain
+              </Link>
+            )}
+          </nav>
+        </div>
+
+        {activeCaseId && (
+          <>
+            <div>
+              <div className="mb-2 px-3 font-mono text-[10px] font-semibold uppercase tracking-widest text-slate-400">
+                Case Workspace
+              </div>
+              <nav className="space-y-1">
+                {(
+                  [
+                    ['evidence', 'Evidence Vault', <FileSpreadsheet key="e" className="h-4 w-4" />],
+                    ['findings', 'Correlation Triage', <GitCompare key="f" className="h-4 w-4" />],
+                    ['notes', 'Notes & Bookmarks', <BookmarkCheck key="n" className="h-4 w-4" />],
+                    ['reports', 'Export Dossier', <FileCheck2 key="r" className="h-4 w-4" />],
+                  ] as const
+                ).map(([tabKey, label, icon]) => (
+                  <Link
+                    key={tabKey}
+                    to={`/cases/${activeCaseId}?tab=${tabKey}`}
+                    onClick={onClose}
+                    className={navItemClass(activeTab === tabKey)}
+                  >
+                    {icon}
+                    {label}
+                  </Link>
+                ))}
+              </nav>
+            </div>
+
+            <div>
+              <div className="mb-2 px-3 font-mono text-[10px] font-semibold uppercase tracking-widest text-slate-400">
+                Intel Studio
+              </div>
+              <nav className="space-y-1">
+                {(
+                  [
+                    ['summary', 'Case Summary', <Database key="s" className="h-3.5 w-3.5" />],
+                    ['charts', 'Charts & Patterns', <Activity key="c" className="h-3.5 w-3.5" />],
+                    ['graph', 'Link Graph', <Network key="g" className="h-3.5 w-3.5" />],
+                    ['map', 'Tower Map', <MapPin key="m" className="h-3.5 w-3.5" />],
+                    ['compare', 'Compare Numbers', <GitCompareArrows key="cp" className="h-3.5 w-3.5" />],
+                    ['timeline', 'Unified Timeline', <Clock key="t" className="h-3.5 w-3.5" />],
+                    ['cdr', 'CDR Contacts', <Phone key="cd" className="h-3.5 w-3.5" />],
+                    ['ipdr', 'IPDR Endpoints', <Globe key="ip" className="h-3.5 w-3.5" />],
+                    ['tower', 'Tower Hits', <Radio key="tw" className="h-3.5 w-3.5" />],
+                  ] as const
+                ).map(([viewKey, label, icon]) => (
+                  <Link
+                    key={viewKey}
+                    to={`/cases/${activeCaseId}?tab=analytics&view=${viewKey}`}
+                    onClick={onClose}
+                    className={navItemClass(activeTab === 'analytics' && activeView === viewKey)}
+                  >
+                    {icon}
+                    {label}
+                  </Link>
+                ))}
+              </nav>
+            </div>
+          </>
+        )}
+      </div>
+
+      <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3 text-[11px]">
+        <div className="flex items-center gap-1.5 font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+          <CheckCircle2 className="h-3.5 w-3.5" />
+          AIR-GAPPED INTEGRITY
+        </div>
+        <p className="mt-1 text-slate-500">Zero external calls · Evidence hashed on intake.</p>
+      </div>
+    </div>
+  );
+
+  return (
+    <>
+      <aside className="hidden w-64 shrink-0 border-r border-slate-200/90 bg-white/80 backdrop-blur-xl dark:border-slate-800/90 dark:bg-[#050b16]/90 lg:block">
+        <div className="sticky top-0 h-screen overflow-y-auto">{content}</div>
+      </aside>
+      {open && (
+        <div className="fixed inset-0 z-40 flex lg:hidden">
+          <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={onClose} />
+          <aside className="relative z-50 h-full w-72 overflow-y-auto border-r border-slate-800 bg-white dark:bg-[#050b16]">
+            <button
+              type="button"
+              className="absolute right-3 top-3 rounded-lg p-1.5 text-slate-400 hover:bg-slate-800"
+              onClick={onClose}
+              aria-label="Close navigation"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            {content}
+          </aside>
+        </div>
+      )}
+    </>
+  );
+}
+
+function TopCommandBar({
+  profile,
+  darkMode,
+  onToggleTheme,
+  onLogout,
+  onOpenMenu,
+}: {
+  profile: UserProfile;
+  darkMode: boolean;
+  onToggleTheme: () => void;
+  onLogout: () => void;
+  onOpenMenu: () => void;
+}) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [quickQuery, setQuickQuery] = useState('');
+  const caseMatch = location.pathname.match(/^\/cases\/([^/]+)$/);
+  const activeCaseId = caseMatch ? caseMatch[1] : null;
+
+  function jumpToSubscriber(event: FormEvent) {
+    event.preventDefault();
+    if (!activeCaseId || !quickQuery.trim()) return;
+    navigate(`/cases/${activeCaseId}?tab=analytics&view=timeline&sub=${encodeURIComponent(quickQuery.trim())}`);
+    setQuickQuery('');
+  }
+
+  return (
+    <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/80 backdrop-blur-lg dark:border-slate-800/90 dark:bg-[#050b16]/85">
+      <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            className={`${compactSecondaryButton} lg:hidden`}
+            onClick={onOpenMenu}
+            aria-label="Open navigation"
+          >
+            <Menu className="h-4 w-4" />
+          </button>
+          {activeCaseId ? (
+            <form onSubmit={jumpToSubscriber} className="hidden items-center gap-2 sm:flex">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  className="w-64 rounded-lg border border-slate-300/90 bg-white/90 py-1.5 pl-8 pr-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#030712] dark:text-slate-100"
+                  placeholder="Jump to number (+919876543210)…"
+                  value={quickQuery}
+                  onChange={(e) => setQuickQuery(e.target.value)}
+                />
+              </div>
+              <button className={compactSecondaryButton} disabled={!quickQuery.trim()}>
+                Trace
+              </button>
+            </form>
+          ) : (
+            <div className="font-mono text-xs text-slate-500">
+              WORKSTATION / <span className="text-cyan-600 dark:text-cyan-400">OPERATIONS</span>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 text-xs">
+          <button
+            type="button"
+            className={compactSecondaryButton}
+            aria-label={`Switch to ${darkMode ? 'light' : 'dark'} theme`}
+            onClick={onToggleTheme}
+          >
+            {darkMode ? <Sun className="h-3.5 w-3.5 text-amber-400" /> : <Moon className="h-3.5 w-3.5 text-slate-600" />}
+            <span className="hidden sm:inline">{darkMode ? 'Daylight' : 'Tactical Dark'}</span>
+          </button>
+          <span className="hidden items-center gap-2 rounded-lg border border-slate-200 bg-slate-100/70 px-2.5 py-1.5 dark:border-slate-800 dark:bg-[#0a1324] md:inline-flex">
+            <span className="font-medium">{profile.full_name || profile.username}</span>
+            <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-700 dark:text-cyan-300">
+              {profile.role}
+            </span>
+          </span>
+          <button className={compactSecondaryButton} onClick={onLogout}>
+            <LogOut className="h-3.5 w-3.5" />
+            Sign out
+          </button>
         </div>
       </div>
     </header>
@@ -185,6 +576,8 @@ function CaseListPage({ profile }: { profile: UserProfile }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [creating, setCreating] = useState(false);
+  const [loadingDemo, setLoadingDemo] = useState(false);
+  const [searchText, setSearchText] = useState('');
   const canCreate = profile.role === 'ADMIN' || profile.role === 'SUPERVISOR';
 
   async function reload() {
@@ -223,35 +616,146 @@ function CaseListPage({ profile }: { profile: UserProfile }) {
     }
   }
 
+  async function loadDemoCase() {
+    setLoadingDemo(true);
+    setError('');
+    try {
+      const { data } = await apiClient.post<DemoGenerateResult>(
+        '/demo/generate',
+        { volume: 'small', seed: 42, auto_ingest: true },
+        { timeout: 120_000 },
+      );
+      navigate(`/cases/${data.case_id}?tab=analytics&view=charts`);
+    } catch (requestError) {
+      setError(errorMessage(requestError));
+    } finally {
+      setLoadingDemo(false);
+    }
+  }
+
+  const openCount = cases.filter((c) => c.status === 'OPEN').length;
+  const filteredCases = cases.filter((item) => {
+    const q = searchText.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      item.title.toLowerCase().includes(q) ||
+      item.case_number.toLowerCase().includes(q)
+    );
+  });
+
   return (
-    <section className={shellClass}>
-      <PageTitle title="Investigation cases" subtitle="Case records are visible according to your assigned case access." />
-      {error && <div className="mb-4"><Message>{error}</Message></div>}
+    <section className={`${shellClass} tt-enter space-y-6`}>
+      {/* Operations Banner */}
+      <div className={`${heroCardClass} ${loadingDemo ? 'tt-scan-line' : ''} grid gap-6 lg:grid-cols-[1.4fr_1fr] lg:items-center`}>
+        <div>
+          <div className="inline-flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-widest text-cyan-600 dark:text-cyan-400">
+            <Radio className="h-3.5 w-3.5" /> Investigation Command Center
+          </div>
+          <h1 className="mt-1.5 text-2xl font-bold tracking-tight sm:text-3xl">
+            Active Forensic Dossiers
+          </h1>
+          <p className="mt-1.5 max-w-2xl text-sm text-slate-600 dark:text-slate-300">
+            Select an authorized investigation workspace or spin up the pre-seeded Operation Midnight dataset with CDR, IPDR, Tower Dump, and cell-site coordinates ready to explore.
+          </p>
+          {canCreate && (
+            <div className="mt-4 flex flex-wrap gap-3">
+              <button
+                type="button"
+                className={primaryButton}
+                onClick={() => void loadDemoCase()}
+                disabled={loadingDemo}
+              >
+                {loadingDemo ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+                {loadingDemo ? 'Deploying Demo Case…' : 'Launch Operation Midnight Demo'}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-3 gap-3">
+          <div className={subCardClass}>
+            <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">Total Cases</div>
+            <div className="mt-1 text-2xl font-bold tabular-nums">{cases.length}</div>
+          </div>
+          <div className={subCardClass}>
+            <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">Open</div>
+            <div className="mt-1 text-2xl font-bold tabular-nums text-emerald-500">{openCount}</div>
+          </div>
+          <div className={subCardClass}>
+            <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">Posture</div>
+            <div className="mt-1 text-sm font-bold text-cyan-500">Offline</div>
+          </div>
+        </div>
+      </div>
+
+      {error && <Message>{error}</Message>}
+
       {canCreate && (
-        <form onSubmit={createCase} className={`${cardClass} mb-6 grid gap-3 md:grid-cols-4`}>
-          <h2 className="font-semibold md:col-span-4">Create case</h2>
-          <input className={inputClass} name="case_number" required maxLength={100} placeholder="Case number" aria-label="Case number" />
-          <input className={inputClass} name="title" required maxLength={500} placeholder="Case title" aria-label="Case title" />
-          <input className={inputClass} name="description" placeholder="Description (optional)" aria-label="Description" />
+        <form onSubmit={createCase} className={`${cardClass} grid gap-3 md:grid-cols-[1fr_1.4fr_1.4fr_auto] md:items-end`}>
+          <div className="flex items-center gap-2 font-semibold md:col-span-4">
+            <FolderPlus className="h-4 w-4 text-cyan-500" />
+            <h2>Open New Investigation Case</h2>
+          </div>
+          <input className={`${inputClass} font-mono`} name="case_number" required maxLength={100} placeholder="Case ID (e.g. CASE-2026-01)" aria-label="Case number" />
+          <input className={inputClass} name="title" required maxLength={500} placeholder="Investigation title" aria-label="Case title" />
+          <input className={inputClass} name="description" placeholder="Brief summary (optional)" aria-label="Description" />
           <button className={primaryButton} disabled={creating}>{creating ? 'Creating…' : 'Create case'}</button>
         </form>
       )}
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="font-mono text-xs font-semibold uppercase tracking-widest text-slate-500">
+          Assigned Case Files ({filteredCases.length})
+        </h2>
+        <div className="relative w-full sm:w-72">
+          <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+          <input
+            className={`${inputClass} pl-8`}
+            placeholder="Filter by case ID or title…"
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+          />
+        </div>
+      </div>
+
       {loading ? (
-        <p role="status">Loading cases…</p>
-      ) : cases.length === 0 ? (
-        <div className={cardClass}><p>No cases are currently assigned to this account.</p></div>
+        <p role="status" className="text-sm text-slate-500">Loading cases…</p>
+      ) : filteredCases.length === 0 ? (
+        <div className={cardClass}>
+          <p className="text-sm text-slate-500">
+            {cases.length === 0
+              ? 'No cases are currently assigned to this account.'
+              : 'No cases match that filter.'}
+          </p>
+        </div>
       ) : (
-        <div className="grid gap-3 md:grid-cols-2">
-          {cases.map((item) => (
-            <Link key={item.case_id} to={`/cases/${item.case_id}`} className={`${cardClass} block hover:border-blue-400`}>
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h2 className="font-semibold">{item.title}</h2>
-                  <p className="mt-1 text-sm text-slate-500">{item.case_number}</p>
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {filteredCases.map((item, idx) => (
+            <Link
+              key={item.case_id}
+              to={`/cases/${item.case_id}`}
+              style={{ animationDelay: `${Math.min(idx * 45, 320)}ms` }}
+              className={`${cardClass} tt-brackets tt-enter group flex flex-col justify-between transition-all duration-200 hover:-translate-y-1 hover:border-cyan-400/60`}
+            >
+              <div>
+                <div className="flex items-start justify-between gap-3">
+                  <span className="rounded bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-cyan-700 dark:text-cyan-300">
+                    {item.case_number}
+                  </span>
+                  <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    {item.status}
+                  </span>
                 </div>
-                <span className="rounded-full bg-slate-100 px-2 py-1 text-xs dark:bg-slate-700">{item.status}</span>
+                <h3 className="mt-3 text-lg font-semibold group-hover:text-cyan-600 dark:group-hover:text-cyan-300">
+                  {item.title}
+                </h3>
               </div>
-              <p className="mt-4 text-xs text-slate-500">Created {new Date(item.created_at).toLocaleString()}</p>
+              <div className="mt-5 flex items-center justify-between border-t border-slate-200/70 pt-3 text-xs text-slate-500 dark:border-slate-800">
+                <span>{new Date(item.created_at).toLocaleDateString()}</span>
+                <span className="inline-flex items-center gap-1 font-medium text-cyan-600 dark:text-cyan-400">
+                  Enter Workspace <ArrowRight className="h-3.5 w-3.5 transition group-hover:translate-x-0.5" />
+                </span>
+              </div>
             </Link>
           ))}
         </div>
@@ -260,13 +764,25 @@ function CaseListPage({ profile }: { profile: UserProfile }) {
   );
 }
 
-type CaseTab = 'evidence' | 'analytics' | 'findings' | 'reports';
-
 function CaseDetailPage({ profile }: { profile: UserProfile }) {
   const { caseId = '' } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [caseRecord, setCaseRecord] = useState<CaseRecord | null>(null);
-  const [tab, setTab] = useState<CaseTab>('evidence');
   const [error, setError] = useState('');
+
+  const tab = (searchParams.get('tab') as CaseTab) || 'evidence';
+  const viewParam = (searchParams.get('view') as AnalyticsView) || 'summary';
+  const subParam = searchParams.get('sub') || '';
+
+  function setTab(nextTab: CaseTab, nextView?: AnalyticsView, nextSub?: string) {
+    const next = new URLSearchParams();
+    next.set('tab', nextTab);
+    if (nextTab === 'analytics') {
+      next.set('view', nextView || viewParam || 'summary');
+      if (nextSub) next.set('sub', nextSub);
+    }
+    setSearchParams(next);
+  }
 
   useEffect(() => {
     let active = true;
@@ -279,38 +795,83 @@ function CaseDetailPage({ profile }: { profile: UserProfile }) {
   if (error) return <section className={shellClass}><Message>{error}</Message></section>;
   if (!caseRecord) return <section className={shellClass}><p role="status">Loading case…</p></section>;
 
-  const tabs: { id: CaseTab; label: string }[] = [
-    { id: 'evidence', label: 'Evidence' },
-    { id: 'analytics', label: 'Analytics' },
-    { id: 'findings', label: 'Correlation review' },
-    { id: 'reports', label: 'Reports' },
+  const tabs: { id: CaseTab; label: string; icon: ReactNode }[] = [
+    { id: 'evidence', label: 'Evidence Vault', icon: <FileSpreadsheet className="h-4 w-4" /> },
+    { id: 'analytics', label: 'Intel Studio', icon: <BarChart3 className="h-4 w-4" /> },
+    { id: 'findings', label: 'Correlation Triage', icon: <GitCompare className="h-4 w-4" /> },
+    { id: 'notes', label: 'Case Logbook', icon: <BookmarkCheck className="h-4 w-4" /> },
+    { id: 'reports', label: 'Export Dossier', icon: <FileCheck2 className="h-4 w-4" /> },
   ];
 
   return (
-    <section className={shellClass}>
-      <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <Link className="text-sm text-blue-700 hover:underline dark:text-blue-300" to="/cases">← All cases</Link>
-          <PageTitle title={caseRecord.title} subtitle={`${caseRecord.case_number} · ${caseRecord.status}`} />
+    <section className={`${shellClass} tt-enter space-y-5`}>
+      <div className={heroCardClass}>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <Link className="inline-flex items-center gap-1 font-mono text-xs text-cyan-600 hover:underline dark:text-cyan-400" to="/cases">
+              <ArrowLeft className="h-3.5 w-3.5" /> ALL CASES
+            </Link>
+            <h1 className="mt-1.5 text-2xl font-bold tracking-tight">{caseRecord.title}</h1>
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            <span className="rounded-md bg-cyan-500/10 px-2.5 py-1 font-mono font-semibold text-cyan-700 dark:text-cyan-300">
+              {caseRecord.case_number}
+            </span>
+            <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-3 py-1 font-semibold text-emerald-700 dark:text-emerald-300">
+              {caseRecord.status}
+            </span>
+          </div>
+        </div>
+
+        <div role="tablist" aria-label="Case sections" className="mt-5 flex flex-wrap gap-2 border-t border-slate-200/70 pt-4 dark:border-slate-800">
+          {tabs.map((item) => (
+            <button
+              key={item.id}
+              role="tab"
+              aria-selected={tab === item.id}
+              className={tab === item.id ? primaryButton : secondaryButton}
+              onClick={() => setTab(item.id)}
+            >
+              {item.icon}
+              {item.label}
+            </button>
+          ))}
         </div>
       </div>
-      <div role="tablist" aria-label="Case sections" className="mb-5 flex flex-wrap gap-2 border-b border-slate-200 pb-3 dark:border-slate-700">
-        {tabs.map((item) => (
-          <button
-            key={item.id}
-            role="tab"
-            aria-selected={tab === item.id}
-            className={tab === item.id ? primaryButton : secondaryButton}
-            onClick={() => setTab(item.id)}
-          >
-            {item.label}
-          </button>
-        ))}
-      </div>
-      {tab === 'evidence' && <EvidencePanel caseId={caseId} canInvestigate={['ADMIN', 'SUPERVISOR', 'INVESTIGATOR'].includes(profile.role)} />}
-      {tab === 'analytics' && <AnalyticsPanel caseId={caseId} />}
-      {tab === 'findings' && <FindingsPanel caseId={caseId} canReview={['ADMIN', 'SUPERVISOR', 'INVESTIGATOR'].includes(profile.role)} />}
-      {tab === 'reports' && <ReportsPanel caseId={caseId} canGenerate={['ADMIN', 'SUPERVISOR', 'INVESTIGATOR'].includes(profile.role)} />}
+
+      {tab === 'evidence' && (
+        <EvidencePanel
+          caseId={caseId}
+          canInvestigate={['ADMIN', 'SUPERVISOR', 'INVESTIGATOR'].includes(profile.role)}
+        />
+      )}
+      {tab === 'analytics' && (
+        <AnalyticsPanel
+          caseId={caseId}
+          view={viewParam}
+          onChangeView={(nextView) => setTab('analytics', nextView, subParam)}
+          initialSubscriber={subParam}
+        />
+      )}
+      {tab === 'findings' && (
+        <FindingsPanel
+          caseId={caseId}
+          canReview={['ADMIN', 'SUPERVISOR', 'INVESTIGATOR'].includes(profile.role)}
+        />
+      )}
+      {tab === 'notes' && (
+        <CaseNotesPanel
+          caseId={caseId}
+          canEdit={['ADMIN', 'SUPERVISOR', 'INVESTIGATOR'].includes(profile.role)}
+          onJumpToEntity={(entityValue) => setTab('analytics', 'timeline', entityValue)}
+        />
+      )}
+      {tab === 'reports' && (
+        <ReportsPanel
+          caseId={caseId}
+          canGenerate={['ADMIN', 'SUPERVISOR', 'INVESTIGATOR'].includes(profile.role)}
+        />
+      )}
     </section>
   );
 }
@@ -321,6 +882,8 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
   const [datasetType, setDatasetType] = useState('CDR');
   const [templates, setTemplates] = useState<ParserTemplate[]>([]);
   const [selectedTemplate, setSelectedTemplate] = useState('');
+  const [pickedFile, setPickedFile] = useState<File | null>(null);
+  const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -349,6 +912,11 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
   useEffect(() => { void reload(); }, [caseId]);
 
   useEffect(() => {
+    if (datasetType === 'CELL_SITE') {
+      setTemplates([]);
+      setSelectedTemplate('');
+      return;
+    }
     let active = true;
     apiClient.get<ParserTemplate[]>(`/cases/${caseId}/parser-templates`, {
       params: { dataset_type: datasetType },
@@ -369,7 +937,8 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
   async function upload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
-    const file = (form.elements.namedItem('evidence_file') as HTMLInputElement).files?.[0];
+    const inputFile = (form.elements.namedItem('evidence_file') as HTMLInputElement).files?.[0];
+    const file = pickedFile || inputFile;
     if (!file) return;
     setBusy(true);
     setError('');
@@ -377,26 +946,45 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
     setTimezone('');
     const payload = new FormData();
     payload.append('file', file);
-    payload.append('dataset_type', datasetType);
-    if (selectedTemplate) payload.append('template_id', selectedTemplate);
     try {
-      const { data } = await apiClient.post<{
-        file_id: string;
-        original_filename: string;
-        proposed_mappings: ColumnMapping[];
-      }>(`/cases/${caseId}/evidence/upload`, payload, { timeout: 10 * 60 * 1000 });
-      setSelectedFile(data.file_id);
-      setMappings(data.proposed_mappings);
-      const schema = await apiClient.get<string[]>(`/cases/${caseId}/schema/${datasetType}`);
-      setCanonicalFields(schema.data);
-      setNotice(`Uploaded ${data.original_filename}. Confirm the mapping after reviewing every proposed field.`);
-      await reload();
+      if (datasetType === 'CELL_SITE') {
+        const { data } = await apiClient.post<{
+          upserted: number;
+          sha256_hash: string;
+        }>(`/cases/${caseId}/cell-sites/import`, payload, { timeout: 10 * 60 * 1000 });
+        setSelectedFile('');
+        setMappings([]);
+        setNotice(`Imported ${data.upserted} cell-site reference records (SHA-256 ${data.sha256_hash.slice(0, 12)}…).`);
+        await reload();
+      } else {
+        payload.append('dataset_type', datasetType);
+        if (selectedTemplate) payload.append('template_id', selectedTemplate);
+        const { data } = await apiClient.post<{
+          file_id: string;
+          original_filename: string;
+          proposed_mappings: ColumnMapping[];
+        }>(`/cases/${caseId}/evidence/upload`, payload, { timeout: 10 * 60 * 1000 });
+        setSelectedFile(data.file_id);
+        setMappings(data.proposed_mappings);
+        const schema = await apiClient.get<string[]>(`/cases/${caseId}/schema/${datasetType}`);
+        setCanonicalFields(schema.data);
+        setNotice(`Uploaded ${data.original_filename}. Confirm column mappings below after review.`);
+        await reload();
+      }
     } catch (requestError) {
       setError(errorMessage(requestError));
     } finally {
       setBusy(false);
+      setPickedFile(null);
       form.reset();
     }
+  }
+
+  function handleDrop(event: DragEvent<HTMLLabelElement>) {
+    event.preventDefault();
+    setDragging(false);
+    const dropped = event.dataTransfer.files?.[0];
+    if (dropped) setPickedFile(dropped);
   }
 
   async function openMapping(fileId: string, type: string | null) {
@@ -457,75 +1045,167 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
     }
   }
 
+  const datasetCards = [
+    { id: 'CDR', title: 'CDR', desc: 'Call logs, A/B party, IMEI' },
+    { id: 'IPDR', title: 'IPDR', desc: 'Data sessions, IPs & ports' },
+    { id: 'TOWER', title: 'Tower Dump', desc: 'Cell sightings & timestamps' },
+    { id: 'CELL_SITE', title: 'Cell-Site Ref', desc: 'Tower lat/lon & azimuths' },
+  ];
+
   return (
     <div className="space-y-5">
       {error && <Message>{error}</Message>}
       {notice && <Message kind="info">{notice}</Message>}
+
       {canInvestigate && (
-        <form onSubmit={upload} className={`${cardClass} grid gap-3 md:grid-cols-[1fr_180px_1fr_auto] md:items-end`}>
-          <label className="text-sm font-medium">
-            Original evidence file
-            <input className={`${inputClass} mt-1`} name="evidence_file" type="file" accept=".csv,.tsv,.txt,.xlsx,.xls" required />
+        <form onSubmit={upload} className={`${cardClass} space-y-4`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-semibold">Evidence Intake &amp; Vault Ingestion</h2>
+            <span className="font-mono text-[11px] text-slate-500">Immutable SHA-256 on receipt</span>
+          </div>
+
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            {datasetCards.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setDatasetType(item.id);
+                  setSelectedTemplate('');
+                }}
+                className={`rounded-lg border p-3 text-left transition ${
+                  datasetType === item.id
+                    ? 'border-cyan-500 bg-cyan-500/10 ring-1 ring-cyan-500/40'
+                    : 'border-slate-200 hover:border-slate-300 dark:border-slate-800 dark:hover:border-slate-700'
+                }`}
+              >
+                <div className="font-mono text-xs font-bold text-cyan-600 dark:text-cyan-400">{item.title}</div>
+                <div className="mt-0.5 text-xs text-slate-500">{item.desc}</div>
+              </button>
+            ))}
+          </div>
+
+          <label
+            onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={handleDrop}
+            className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-6 text-center transition ${
+              dragging
+                ? 'border-cyan-400 bg-cyan-500/10'
+                : 'border-slate-300 hover:border-cyan-500/50 dark:border-slate-700 dark:bg-[#050b16]/60'
+            }`}
+          >
+            <UploadCloud className={`h-8 w-8 transition-transform duration-200 ${dragging ? '-translate-y-1 scale-110 text-cyan-400' : 'text-cyan-500'}`} />
+            <div className="mt-2 text-sm font-medium">
+              {pickedFile ? (
+                <span className="font-mono text-cyan-600 dark:text-cyan-300">
+                  Selected: {pickedFile.name} ({Math.round(pickedFile.size / 1024)} KB)
+                </span>
+              ) : (
+                <>Drag &amp; drop a CSV or Excel file here, or <span className="text-cyan-600 underline dark:text-cyan-400">browse</span></>
+              )}
+            </div>
+            <div className="mt-1 text-xs text-slate-500">Supports .csv, .tsv, .txt, .xlsx, .xls</div>
+            <input
+              className="sr-only"
+              name="evidence_file"
+              type="file"
+              accept=".csv,.tsv,.txt,.xlsx,.xls"
+              required={!pickedFile}
+              onChange={(e) => setPickedFile(e.target.files?.[0] || null)}
+            />
           </label>
-          <label className="text-sm font-medium">
-            Dataset
-            <select className={`${inputClass} mt-1`} value={datasetType} onChange={(event) => { setDatasetType(event.target.value); setSelectedTemplate(''); }}>
-              <option value="CDR">CDR</option>
-              <option value="IPDR">IPDR</option>
-              <option value="TOWER">Tower dump</option>
-            </select>
-          </label>
-          <label className="text-sm font-medium">
-            Parser template (optional)
-            <select className={`${inputClass} mt-1`} value={selectedTemplate} onChange={(event) => setSelectedTemplate(event.target.value)}>
-              <option value="">Automatic header mapping</option>
-              {templates.map((template) => (
-                <option key={template.template_id} value={template.template_id}>
-                  {template.template_name}{template.operator_name ? ` · ${template.operator_name}` : ''} · {template.timezone_default}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button className={primaryButton} disabled={busy}>{busy ? 'Processing…' : 'Upload & normalize'}</button>
-          <p className="text-xs text-slate-500 md:col-span-3">
-            Original uploads are retained as evidence. Verify the SHA-256 and review mapping and quality before relying on normalized output.
-          </p>
+
+          <div className="grid gap-3 md:grid-cols-[1fr_auto] md:items-end">
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+              Saved parser template (optional)
+              <select
+                className={`${inputClass} mt-1`}
+                disabled={datasetType === 'CELL_SITE'}
+                value={selectedTemplate}
+                onChange={(event) => setSelectedTemplate(event.target.value)}
+              >
+                <option value="">Automatic header alias detection</option>
+                {templates.map((template) => (
+                  <option key={template.template_id} value={template.template_id}>
+                    {template.template_name}{template.operator_name ? ` · ${template.operator_name}` : ''} · {template.timezone_default}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button className={primaryButton} disabled={busy || !pickedFile}>
+              {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+              {busy ? 'Processing…' : 'Upload & normalize'}
+            </button>
+          </div>
         </form>
       )}
+
       <div className={cardClass}>
         <div className="mb-4 flex items-center justify-between gap-3">
-          <h2 className="font-semibold">Evidence register</h2>
-          <button className={secondaryButton} onClick={() => void reload()}>Refresh</button>
+          <h2 className="font-semibold">Chain-of-Custody Evidence Register ({files.length})</h2>
+          <button className={compactSecondaryButton} onClick={() => void reload()}>
+            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+          </button>
         </div>
         {files.length === 0 ? <p className="text-sm text-slate-500">No evidence files have been added to this case.</p> : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[780px] text-left text-sm">
-              <thead><tr className="border-b text-xs uppercase text-slate-500">
-                <th className="py-2 pr-3">Original filename</th><th className="py-2 pr-3">Dataset</th>
-                <th className="py-2 pr-3">Rows / valid</th><th className="py-2 pr-3">SHA-256</th><th className="py-2">Actions</th>
+          <div className={tableWrapClass}>
+            <table className="w-full min-w-[820px] text-left text-sm tabular-nums">
+              <thead><tr className={tableHeadRowClass}>
+                <th className="px-3 py-2.5">Source file</th><th className="px-3 py-2.5">Type</th>
+                <th className="px-3 py-2.5">Quality health</th><th className="px-3 py-2.5">SHA-256 fingerprint</th><th className="px-3 py-2.5">Actions</th>
               </tr></thead>
               <tbody>
-                {files.map((file) => (
-                  <tr key={file.file_id} className="border-b border-slate-100 align-top dark:border-slate-700">
-                    <td className="py-3 pr-3">{file.original_filename}<div className="text-xs text-slate-500">{new Date(file.uploaded_at).toLocaleString()}</div></td>
-                    <td className="py-3 pr-3">{file.dataset_type || 'Unclassified'}</td>
-                    <td className="py-3 pr-3">{file.total_rows ?? '—'} / {file.valid_rows ?? '—'}<div className="text-xs text-slate-500">duplicates {file.duplicate_rows ?? '—'} · errors {file.error_rows ?? '—'}</div></td>
-                    <td className="max-w-xs break-all py-3 pr-3 font-mono text-xs">{file.sha256_hash}</td>
-                    <td className="py-3">
-                      <div className="flex flex-wrap gap-2">
-                        <button className={secondaryButton} onClick={() => void loadQuality(file.file_id)}>Quality</button>
-                        {canInvestigate && <button className={secondaryButton} onClick={() => void openMapping(file.file_id, file.dataset_type)}>Review mapping</button>}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {files.map((file) => {
+                  const total = file.total_rows || 0;
+                  const valid = file.valid_rows || 0;
+                  const dupes = file.duplicate_rows || 0;
+                  const errs = file.error_rows || 0;
+                  const validPct = total > 0 ? Math.round((valid / total) * 100) : 0;
+                  const errPct = total > 0 ? Math.round(((dupes + errs) / total) * 100) : 0;
+                  return (
+                    <tr key={file.file_id} className={`${tableBodyRowClass} align-top`}>
+                      <td className="px-3 py-3 font-medium">
+                        {file.original_filename}
+                        <div className="mt-0.5 text-xs font-normal text-slate-500">{new Date(file.uploaded_at).toLocaleString()}</div>
+                      </td>
+                      <td className="px-3 py-3">
+                        <span className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold ${DATASET_BADGE[file.dataset_type || ''] || 'bg-slate-500/15 text-slate-500'}`}>
+                          {file.dataset_type || 'Unclassified'}
+                        </span>
+                      </td>
+                      <td className="px-3 py-3">
+                        <div className="text-xs">
+                          <strong>{valid}</strong> / {total || '—'} valid
+                          <span className="ml-2 text-slate-500">({dupes} dup · {errs} err)</span>
+                        </div>
+                        {total > 0 && (
+                          <div className="mt-1.5 flex h-1.5 w-36 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                            <div className="bg-emerald-500 transition-all duration-500" style={{ width: `${validPct}%` }} />
+                            <div className="bg-amber-500 transition-all duration-500" style={{ width: `${errPct}%` }} />
+                          </div>
+                        )}
+                      </td>
+                      <td className="max-w-[210px] break-all px-3 py-3 font-mono text-[11px] text-slate-500">{file.sha256_hash}</td>
+                      <td className="px-3 py-3">
+                        <div className="flex flex-wrap gap-2">
+                          <button className={compactSecondaryButton} onClick={() => void loadQuality(file.file_id)}>Quality</button>
+                          {canInvestigate && file.dataset_type !== 'CELL_SITE' && (
+                            <button className={compactSecondaryButton} onClick={() => void openMapping(file.file_id, file.dataset_type)}>Review mapping</button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </div>
+
       <div className={cardClass}>
-        <h2 className="font-semibold">Case-linked cell-site references</h2>
+        <h2 className="font-semibold">Case-Linked Cell-Site References</h2>
         <p className="mt-1 text-xs text-slate-500">
           Coordinates are reference estimates or source-provided values; they do not prove a device’s exact location.
         </p>
@@ -533,50 +1213,52 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
         {!cellSites || cellSites.items.length === 0 ? (
           <p className="mt-3 text-sm text-slate-500">No cell-site reference records are linked to evidence in this case.</p>
         ) : (
-          <div className="mt-3 overflow-x-auto">
-            <table className="w-full min-w-[650px] text-left text-sm">
-              <thead><tr className="border-b text-xs uppercase text-slate-500"><th className="py-2">Cell ID</th><th className="py-2">Latitude / longitude</th><th className="py-2">Status</th><th className="py-2">Source evidence</th></tr></thead>
+          <div className={`mt-3 ${tableWrapClass}`}>
+            <table className="w-full min-w-[650px] text-left text-sm tabular-nums">
+              <thead><tr className={tableHeadRowClass}><th className="px-3 py-2.5">Cell ID</th><th className="px-3 py-2.5">Latitude / longitude</th><th className="px-3 py-2.5">Status</th><th className="px-3 py-2.5">Source evidence</th></tr></thead>
               <tbody>
                 {cellSites.items.map((site) => (
-                  <tr key={site.cell_id_norm} className="border-b border-slate-100 dark:border-slate-700">
-                    <td className="py-2 font-mono">{site.cell_id_norm}</td>
-                    <td className="py-2">{site.latitude ?? '—'}, {site.longitude ?? '—'}</td>
-                    <td className="py-2">{site.verification_status}</td>
-                    <td className="py-2 font-mono text-xs">{site.source_evidence_file_id || '—'}<div className="text-slate-500">{site.source_provenance}</div></td>
+                  <tr key={site.cell_id_norm} className={tableBodyRowClass}>
+                    <td className="px-3 py-2.5 font-mono">{site.cell_id_norm}</td>
+                    <td className="px-3 py-2.5">{site.latitude ?? '—'}, {site.longitude ?? '—'}</td>
+                    <td className="px-3 py-2.5">{site.verification_status}</td>
+                    <td className="px-3 py-2.5 font-mono text-xs">{site.source_evidence_file_id || '—'}<div className="text-slate-500">{site.source_provenance}</div></td>
                   </tr>
                 ))}
               </tbody>
             </table>
-            {cellSites.total > cellSites.items.length && <p className="mt-2 text-xs text-slate-500">Showing {cellSites.items.length} of {cellSites.total} references.</p>}
+            {cellSites.total > cellSites.items.length && <p className="px-3 py-2 text-xs text-slate-500">Showing {cellSites.items.length} of {cellSites.total} references.</p>}
           </div>
         )}
       </div>
+
       {quality && (
         <div className={cardClass}>
-          <h2 className="font-semibold">Quality summary</h2>
+          <h2 className="font-semibold">Quality Breakdown</h2>
           <div className="mt-3 grid gap-3 text-sm sm:grid-cols-4">
             <Metric label="Total rows" value={quality.total_rows} />
             <Metric label="Valid rows" value={quality.valid_rows} />
             <Metric label="Duplicates" value={quality.duplicate_rows} />
             <Metric label="Rows with errors" value={quality.error_rows} />
           </div>
-          <p className="mt-3 text-xs text-slate-500">Sample row contents are not shown here. Flag counts: {JSON.stringify(quality.flag_counts)}</p>
+          <p className="mt-3 font-mono text-xs text-slate-500">Flag counts: {JSON.stringify(quality.flag_counts)}</p>
         </div>
       )}
+
       {selectedFile && canInvestigate && (
         <form onSubmit={confirmMapping} className={`${cardClass} space-y-4`}>
           <div>
             <h2 className="font-semibold">Review and confirm column mapping</h2>
-            <p className="mt-1 text-xs text-slate-500">Unmapped columns are retained in the original file but excluded from these normalized fields. Confirming reprocesses derived data only.</p>
+            <p className="mt-1 text-xs text-slate-500">Unmapped columns remain in the vault file but are excluded from normalized Parquet fields.</p>
           </div>
-          <div className="overflow-x-auto">
+          <div className={tableWrapClass}>
             <table className="w-full min-w-[600px] text-left text-sm">
-              <thead><tr className="border-b text-xs uppercase text-slate-500"><th className="py-2">Source column</th><th className="py-2">Canonical field</th><th className="py-2">Match / confidence</th></tr></thead>
+              <thead><tr className={tableHeadRowClass}><th className="px-3 py-2.5">Source column</th><th className="px-3 py-2.5">Canonical field</th><th className="px-3 py-2.5">Match / confidence</th></tr></thead>
               <tbody>
                 {mappings.map((mapping, index) => (
-                  <tr key={mapping.source_col} className="border-b border-slate-100 dark:border-slate-700">
-                    <td className="py-2 font-medium">{mapping.source_col}</td>
-                    <td className="py-2">
+                  <tr key={mapping.source_col} className={tableBodyRowClass}>
+                    <td className="px-3 py-2.5 font-mono text-xs font-medium">{mapping.source_col}</td>
+                    <td className="px-3 py-2.5">
                       <select
                         className={inputClass}
                         value={mapping.canonical_field ?? ''}
@@ -588,17 +1270,17 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
                         {canonicalFields.map((field) => <option key={field} value={field}>{field}</option>)}
                       </select>
                     </td>
-                    <td className="py-2 text-xs text-slate-500">{mapping.match_method} · {Math.round(mapping.confidence * 100)}%</td>
+                    <td className="px-3 py-2.5 text-xs tabular-nums text-slate-500">{mapping.match_method} · {Math.round(mapping.confidence * 100)}%</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
-            <label className="text-sm">Timestamp timezone override (optional)
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Timestamp timezone override (optional)
               <input className={`${inputClass} mt-1`} value={timezone} placeholder="Template timezone or Asia/Kolkata" onChange={(event) => setTimezone(event.target.value)} />
             </label>
-            <label className="text-sm">Save mapping template (optional)
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Save mapping template (optional)
               <input className={`${inputClass} mt-1`} value={templateName} maxLength={255} onChange={(event) => setTemplateName(event.target.value)} placeholder="Template name" />
             </label>
           </div>
@@ -613,22 +1295,40 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
 }
 
 function Metric({ label, value }: { label: string; value: ReactNode }) {
-  return <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-900"><div className="text-xs text-slate-500">{label}</div><div className="mt-1 text-lg font-semibold">{value}</div></div>;
+  return (
+    <div className={subCardClass}>
+      <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">{label}</div>
+      <div className="mt-1 text-xl font-bold tabular-nums">{value}</div>
+    </div>
+  );
 }
 
-function AnalyticsPanel({ caseId }: { caseId: string }) {
+function AnalyticsPanel({
+  caseId,
+  view,
+  onChangeView,
+  initialSubscriber = '',
+}: {
+  caseId: string;
+  view: AnalyticsView;
+  onChangeView: (view: AnalyticsView) => void;
+  initialSubscriber?: string;
+}) {
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
-  const [subscriber, setSubscriber] = useState('');
+  const [subscriber, setSubscriber] = useState(initialSubscriber);
   const [cellId, setCellId] = useState('');
   const [startTime, setStartTime] = useState('');
   const [endTime, setEndTime] = useState('');
-  const [view, setView] = useState<'summary' | 'timeline' | 'cdr' | 'ipdr' | 'tower'>('summary');
   const [timeline, setTimeline] = useState<TimelineResult | null>(null);
   const [contacts, setContacts] = useState<TopContactsResult | null>(null);
   const [destinations, setDestinations] = useState<TopIPDRDestinationsResult | null>(null);
   const [tower, setTower] = useState<TowerObservationsResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (initialSubscriber) setSubscriber(initialSubscriber);
+  }, [initialSubscriber]);
 
   useEffect(() => {
     apiClient.get<AnalyticsSummary>(`/cases/${caseId}/analytics/summary`)
@@ -699,31 +1399,91 @@ function AnalyticsPanel({ caseId }: { caseId: string }) {
     }
   }
 
+  const visualTabs = [
+    ['summary', 'Case summary', <Database key="s" className="h-3.5 w-3.5" />],
+    ['charts', 'Charts & patterns', <Activity key="ch" className="h-3.5 w-3.5" />],
+    ['graph', 'Link graph', <Network key="g" className="h-3.5 w-3.5" />],
+    ['map', 'Tower map', <MapPin key="m" className="h-3.5 w-3.5" />],
+    ['compare', 'Compare numbers', <GitCompareArrows key="co" className="h-3.5 w-3.5" />],
+  ] as const;
+
+  const forensicTabs = [
+    ['timeline', 'Unified timeline', <Clock key="tl" className="h-3.5 w-3.5" />],
+    ['cdr', 'CDR contacts', <Phone key="cd" className="h-3.5 w-3.5" />],
+    ['ipdr', 'IPDR endpoints', <Globe key="ip" className="h-3.5 w-3.5" />],
+    ['tower', 'Tower observations', <Radio key="tw" className="h-3.5 w-3.5" />],
+  ] as const;
+
   return (
     <div className="space-y-5">
       {error && <Message>{error}</Message>}
-      <div role="tablist" aria-label="Analytical views" className="flex flex-wrap gap-2">
-        {([
-          ['summary', 'Case summary'],
-          ['timeline', 'Unified timeline'],
-          ['cdr', 'CDR contacts'],
-          ['ipdr', 'IPDR endpoints'],
-          ['tower', 'Tower observations'],
-        ] as const).map(([key, label]) => (
-          <button
-            key={key}
-            role="tab"
-            aria-selected={view === key}
-            className={view === key ? primaryButton : secondaryButton}
-            onClick={() => { setView(key); setError(''); clearResults(); }}
-          >
-            {label}
-          </button>
-        ))}
+      <div role="tablist" aria-label="Analytical views" className={`${cardClass} grid gap-3 md:grid-cols-2 p-3.5`}>
+        <div>
+          <div className="mb-1.5 font-mono text-[10px] font-semibold uppercase tracking-widest text-slate-400">
+            Visual Intelligence
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {visualTabs.map(([key, label, icon]) => (
+              <button
+                key={key}
+                role="tab"
+                aria-selected={view === key}
+                className={
+                  view === key
+                    ? 'inline-flex items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-600 to-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white shadow-sm'
+                    : compactSecondaryButton
+                }
+                onClick={() => { onChangeView(key); setError(''); clearResults(); }}
+              >
+                {icon}
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div>
+          <div className="mb-1.5 font-mono text-[10px] font-semibold uppercase tracking-widest text-slate-400">
+            Raw Record Forensics
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {forensicTabs.map(([key, label, icon]) => (
+              <button
+                key={key}
+                role="tab"
+                aria-selected={view === key}
+                className={
+                  view === key
+                    ? 'inline-flex items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-600 to-sky-600 px-2.5 py-1.5 text-xs font-semibold text-white shadow-sm'
+                    : compactSecondaryButton
+                }
+                onClick={() => { onChangeView(key); setError(''); clearResults(); }}
+              >
+                {icon}
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
-      {view === 'summary' ? (
+
+      {view === 'charts' ? (
+        <AnalyticsCharts
+          caseId={caseId}
+          initialSubscriber={subscriber}
+          onInspectSubscriber={(sub) => {
+            setSubscriber(sub);
+            onChangeView('timeline');
+          }}
+        />
+      ) : view === 'graph' ? (
+        <NetworkGraphPanel caseId={caseId} initialSubscriber={subscriber} />
+      ) : view === 'map' ? (
+        <CellSiteMapPanel caseId={caseId} initialSubscriber={subscriber} />
+      ) : view === 'compare' ? (
+        <CompareSubscribersPanel caseId={caseId} />
+      ) : view === 'summary' ? (
         <div className={cardClass}>
-          <h2 className="font-semibold">Evidence quality overview</h2>
+          <h2 className="font-semibold">Evidence Quality Overview</h2>
           {!summary ? <p className="mt-3 text-sm text-slate-500">Loading summary…</p> : (
             <>
               <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
@@ -732,10 +1492,12 @@ function AnalyticsPanel({ caseId }: { caseId: string }) {
               </div>
               <div className="mt-5 grid gap-3 md:grid-cols-3">
                 {Object.entries(summary.datasets).map(([dataset, values]) => (
-                  <div key={dataset} className="rounded-lg border border-slate-200 p-3 dark:border-slate-700">
-                    <h3 className="font-semibold">{dataset}</h3>
-                    <p className="mt-1 text-sm text-slate-500">
-                      {values.files} files · {values.rows} rows · {values.valid_rows} valid · {values.duplicate_rows} duplicates · {values.error_rows} errors
+                  <div key={dataset} className={subCardClass}>
+                    <span className={`inline-block rounded-full px-2.5 py-0.5 font-mono text-xs font-semibold ${DATASET_BADGE[dataset] || 'bg-slate-500/15'}`}>
+                      {dataset}
+                    </span>
+                    <p className="mt-2 text-sm tabular-nums text-slate-600 dark:text-slate-300">
+                      {values.files} files · {values.rows} rows · <strong>{values.valid_rows} valid</strong> · {values.duplicate_rows} duplicates · {values.error_rows} errors
                     </p>
                   </div>
                 ))}
@@ -745,48 +1507,70 @@ function AnalyticsPanel({ caseId }: { caseId: string }) {
           )}
         </div>
       ) : (
-        <form onSubmit={runAnalysis} className={`${cardClass} grid gap-3 md:grid-cols-2 lg:grid-cols-4`}>
-          <label className="text-sm">Subscriber identifier {view === 'tower' ? '(optional if cell ID supplied)' : ''}
-            <input className={`${inputClass} mt-1`} required={view !== 'tower'} maxLength={50} value={subscriber} onChange={(event) => { setSubscriber(event.target.value); clearResults(); }} />
-          </label>
-          {view === 'tower' && (
-            <label className="text-sm">Cell ID (optional)
-              <input className={`${inputClass} mt-1`} maxLength={100} value={cellId} onChange={(event) => { setCellId(event.target.value); clearResults(); }} />
+        <form onSubmit={runAnalysis} className={`${cardClass} space-y-3`}>
+          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Subscriber identifier {view === 'tower' ? '(optional if cell ID supplied)' : ''}
+              <input className={`${inputClass} mt-1 font-mono`} required={view !== 'tower'} maxLength={50} placeholder="+919876543210" value={subscriber} onChange={(event) => { setSubscriber(event.target.value); clearResults(); }} />
             </label>
-          )}
-          <label className="text-sm">From (local time)
-            <input className={`${inputClass} mt-1`} type="datetime-local" value={startTime} onChange={(event) => { setStartTime(event.target.value); clearResults(); }} />
-          </label>
-          <label className="text-sm">To (local time)
-            <input className={`${inputClass} mt-1`} type="datetime-local" value={endTime} onChange={(event) => { setEndTime(event.target.value); clearResults(); }} />
-          </label>
-          <button className={`${primaryButton} self-end`} disabled={loading}>{loading ? 'Searching…' : 'Run analysis'}</button>
-          <p className="text-xs text-slate-500 md:col-span-2 lg:col-span-4">
-            Date/time inputs are converted to UTC. Results use imported records only; a cell association does not establish exact device coordinates.
-          </p>
+            {view === 'tower' && (
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Cell ID (optional)
+                <input className={`${inputClass} mt-1 font-mono`} maxLength={100} placeholder="Cell_104" value={cellId} onChange={(event) => { setCellId(event.target.value); clearResults(); }} />
+              </label>
+            )}
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">From (local time)
+              <input className={`${inputClass} mt-1`} type="datetime-local" value={startTime} onChange={(event) => { setStartTime(event.target.value); clearResults(); }} />
+            </label>
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">To (local time)
+              <input className={`${inputClass} mt-1`} type="datetime-local" value={endTime} onChange={(event) => { setEndTime(event.target.value); clearResults(); }} />
+            </label>
+            <button className={`${primaryButton} self-end`} disabled={loading}>
+              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+              {loading ? 'Searching…' : 'Run analysis'}
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 pt-2.5 text-xs dark:border-slate-800">
+            <span className="text-slate-500">Quick fill:</span>
+            {QUICK_TEST_ENTITIES.map((item) => (
+              <button
+                key={item.value}
+                type="button"
+                className={compactSecondaryButton}
+                onClick={() => { setSubscriber(item.value); clearResults(); }}
+              >
+                {item.label} ({item.value})
+              </button>
+            ))}
+            {view === 'tower' && (
+              <>
+                <button type="button" className={compactSecondaryButton} onClick={() => { setCellId('Cell_104'); clearResults(); }}>Cell_104</button>
+                <button type="button" className={compactSecondaryButton} onClick={() => { setCellId('Cell_201'); clearResults(); }}>Cell_201</button>
+              </>
+            )}
+          </div>
         </form>
       )}
       {timeline && (
         <div className={cardClass}>
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-semibold">Unified timeline — {timeline.total_matching} matching records</h2>
-            <button className={secondaryButton} onClick={() => exportCsv(
+            <button className={compactSecondaryButton} onClick={() => exportCsv(
               `timeline-${caseId}.csv`,
               ['timestamp_utc', 'dataset_type', 'subscriber_id', 'counterparty', 'cell_ids', 'event_type', 'details', 'validation_flags', 'source_ref'],
               timeline.events.map((item) => [item.timestamp_utc, item.dataset_type, item.subscriber_id, item.counterparty, item.cell_ids, item.event_type, item.details, item.validation_flags, item.source_ref]),
-            )}>Export displayed rows (CSV)</button>
+            )}><Download className="h-3.5 w-3.5" /> Export displayed rows (CSV)</button>
           </div>
-          {timeline.total_matching > timeline.events.length && <p className="mb-2 text-xs text-amber-700">Showing first {timeline.events.length} of {timeline.total_matching}; narrow the time range to inspect further.</p>}
+          {timeline.total_matching > timeline.events.length && <p className="mb-2 text-xs text-amber-600 dark:text-amber-400">Showing first {timeline.events.length} of {timeline.total_matching}; narrow the time range to inspect further.</p>}
           {timeline.events.length === 0 && <p className="py-4 text-sm text-slate-500">No matching records were found.</p>}
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[900px] text-left text-sm">
-              <thead><tr className="border-b text-xs uppercase text-slate-500"><th className="py-2">Time (UTC)</th><th className="py-2">Dataset</th><th className="py-2">Counterparty</th><th className="py-2">Cell IDs</th><th className="py-2">Event</th><th className="py-2">Source row</th><th className="py-2">Flags</th></tr></thead>
+          <div className={tableWrapClass}>
+            <table className="w-full min-w-[900px] text-left text-sm tabular-nums">
+              <thead><tr className={tableHeadRowClass}><th className="px-3 py-2.5">Time (UTC)</th><th className="px-3 py-2.5">Dataset</th><th className="px-3 py-2.5">Counterparty</th><th className="px-3 py-2.5">Cell IDs</th><th className="px-3 py-2.5">Event</th><th className="px-3 py-2.5">Source row</th><th className="px-3 py-2.5">Flags</th></tr></thead>
               <tbody>{timeline.events.map((item, index) => (
-                <tr key={`${item.source_ref.file_id}-${item.source_ref.source_row_num}-${index}`} className="border-b border-slate-100 dark:border-slate-700">
-                  <td className="py-2">{item.timestamp_utc || 'Invalid timestamp'}</td><td className="py-2">{item.dataset_type}</td>
-                  <td className="py-2">{item.counterparty || '—'}</td><td className="py-2">{item.cell_ids.join(', ') || '—'}</td>
-                  <td className="py-2">{item.event_type}</td><td className="py-2 font-mono text-xs">{item.source_ref.file_id}:{item.source_ref.source_row_num}</td>
-                  <td className="py-2 text-xs">{item.validation_flags.join(', ') || '—'}</td>
+                <tr key={`${item.source_ref.file_id}-${item.source_ref.source_row_num}-${index}`} className={tableBodyRowClass}>
+                  <td className="px-3 py-2">{item.timestamp_utc || 'Invalid timestamp'}</td>
+                  <td className="px-3 py-2"><span className={`rounded-full px-2 py-0.5 font-mono text-xs font-semibold ${DATASET_BADGE[item.dataset_type] || ''}`}>{item.dataset_type}</span></td>
+                  <td className="px-3 py-2 font-mono">{item.counterparty || '—'}</td><td className="px-3 py-2 font-mono text-xs">{item.cell_ids.join(', ') || '—'}</td>
+                  <td className="px-3 py-2">{item.event_type}</td><td className="px-3 py-2 font-mono text-xs text-slate-500">{item.source_ref.file_id?.slice(0, 8)}…:{item.source_ref.source_row_num}</td>
+                  <td className="px-3 py-2 text-xs">{item.validation_flags.join(', ') || '—'}</td>
                 </tr>
               ))}</tbody>
             </table>
@@ -797,22 +1581,22 @@ function AnalyticsPanel({ caseId }: { caseId: string }) {
       {contacts && (
         <div className={cardClass}>
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-semibold">Top CDR contacts — {contacts.subscriber_id}</h2>
-            <button className={secondaryButton} onClick={() => exportCsv(
+            <h2 className="font-semibold">Top CDR contacts — <span className="font-mono">{contacts.subscriber_id}</span></h2>
+            <button className={compactSecondaryButton} onClick={() => exportCsv(
               `cdr-contacts-${caseId}.csv`,
               ['contact', 'record_count', 'total_duration_sec', 'first_seen_utc', 'last_seen_utc', 'source_ref_count', 'source_refs'],
               contacts.contacts.map((item) => [item.contact, item.record_count, item.total_duration_sec, item.first_seen_utc, item.last_seen_utc, item.source_ref_count, item.source_refs]),
-            )}>Export displayed rows (CSV)</button>
+            )}><Download className="h-3.5 w-3.5" /> Export displayed rows (CSV)</button>
           </div>
           <p className="mb-3 text-xs text-slate-500">Duplicate rows excluded: {contacts.duplicates_excluded}. Top {contacts.contacts.length} contacts shown.</p>
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[800px] text-left text-sm">
-              <thead><tr className="border-b text-xs uppercase text-slate-500"><th className="py-2">Contact</th><th className="py-2">Records</th><th className="py-2">Duration (sec)</th><th className="py-2">First seen (UTC)</th><th className="py-2">Last seen (UTC)</th><th className="py-2">Source refs</th></tr></thead>
+          <div className={tableWrapClass}>
+            <table className="w-full min-w-[800px] text-left text-sm tabular-nums">
+              <thead><tr className={tableHeadRowClass}><th className="px-3 py-2.5">Contact</th><th className="px-3 py-2.5">Records</th><th className="px-3 py-2.5">Duration (sec)</th><th className="px-3 py-2.5">First seen (UTC)</th><th className="px-3 py-2.5">Last seen (UTC)</th><th className="px-3 py-2.5">Source refs</th></tr></thead>
               <tbody>{contacts.contacts.map((item) => (
-                <tr key={item.contact} className="border-b border-slate-100 dark:border-slate-700">
-                  <td className="py-2">{item.contact}</td><td className="py-2">{item.record_count}</td><td className="py-2">{item.total_duration_sec}</td>
-                  <td className="py-2">{item.first_seen_utc || '—'}</td><td className="py-2">{item.last_seen_utc || '—'}</td>
-                  <td className="py-2"><details><summary className="cursor-pointer">{item.source_ref_count} references</summary><pre className="max-w-md overflow-auto text-xs">{JSON.stringify(item.source_refs, null, 2)}</pre></details></td>
+                <tr key={item.contact} className={tableBodyRowClass}>
+                  <td className="px-3 py-2.5 font-mono font-semibold">{item.contact}</td><td className="px-3 py-2.5">{item.record_count}</td><td className="px-3 py-2.5">{item.total_duration_sec}</td>
+                  <td className="px-3 py-2.5">{item.first_seen_utc || '—'}</td><td className="px-3 py-2.5">{item.last_seen_utc || '—'}</td>
+                  <td className="px-3 py-2.5"><details><summary className="cursor-pointer text-cyan-600 dark:text-cyan-400">{item.source_ref_count} references</summary><pre className="mt-1 max-w-md overflow-auto rounded bg-slate-50 p-2 text-xs dark:bg-slate-950">{JSON.stringify(item.source_refs, null, 2)}</pre></details></td>
                 </tr>
               ))}</tbody>
             </table>
@@ -824,22 +1608,22 @@ function AnalyticsPanel({ caseId }: { caseId: string }) {
       {destinations && (
         <div className={cardClass}>
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-semibold">IPDR destinations — {destinations.subscriber_id}</h2>
-            <button className={secondaryButton} onClick={() => exportCsv(
+            <h2 className="font-semibold">IPDR destinations — <span className="font-mono">{destinations.subscriber_id}</span></h2>
+            <button className={compactSecondaryButton} onClick={() => exportCsv(
               `ipdr-destinations-${caseId}.csv`,
               ['destination_ip', 'destination_port', 'protocol', 'session_count', 'total_bytes', 'source_ref_count', 'source_refs'],
               destinations.destinations.map((item) => [item.destination_ip, item.destination_port, item.protocol, item.session_count, item.total_bytes, item.source_ref_count, item.source_refs]),
-            )}>Export displayed rows (CSV)</button>
+            )}><Download className="h-3.5 w-3.5" /> Export displayed rows (CSV)</button>
           </div>
           <p className="mb-3 text-xs text-slate-500">Duplicates excluded: {destinations.duplicates_excluded} · invalid destinations excluded: {destinations.invalid_destination_rows}.</p>
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[750px] text-left text-sm">
-              <thead><tr className="border-b text-xs uppercase text-slate-500"><th className="py-2">Destination IP</th><th className="py-2">Port</th><th className="py-2">Protocol</th><th className="py-2">Sessions</th><th className="py-2">Bytes</th><th className="py-2">Source refs</th></tr></thead>
+          <div className={tableWrapClass}>
+            <table className="w-full min-w-[750px] text-left text-sm tabular-nums">
+              <thead><tr className={tableHeadRowClass}><th className="px-3 py-2.5">Destination IP</th><th className="px-3 py-2.5">Port</th><th className="px-3 py-2.5">Protocol</th><th className="px-3 py-2.5">Sessions</th><th className="px-3 py-2.5">Bytes</th><th className="px-3 py-2.5">Source refs</th></tr></thead>
               <tbody>{destinations.destinations.map((item, index) => (
-                <tr key={`${item.destination_ip}-${item.destination_port}-${item.protocol}-${index}`} className="border-b border-slate-100 dark:border-slate-700">
-                  <td className="py-2 font-mono">{item.destination_ip}</td><td className="py-2">{item.destination_port ?? '—'}</td>
-                  <td className="py-2">{item.protocol || '—'}</td><td className="py-2">{item.session_count}</td><td className="py-2">{item.total_bytes}</td>
-                  <td className="py-2"><details><summary className="cursor-pointer">{item.source_ref_count} references</summary><pre className="max-w-md overflow-auto text-xs">{JSON.stringify(item.source_refs, null, 2)}</pre></details></td>
+                <tr key={`${item.destination_ip}-${item.destination_port}-${item.protocol}-${index}`} className={tableBodyRowClass}>
+                  <td className="px-3 py-2.5 font-mono font-semibold">{item.destination_ip}</td><td className="px-3 py-2.5">{item.destination_port ?? '—'}</td>
+                  <td className="px-3 py-2.5">{item.protocol || '—'}</td><td className="px-3 py-2.5">{item.session_count}</td><td className="px-3 py-2.5">{item.total_bytes}</td>
+                  <td className="px-3 py-2.5"><details><summary className="cursor-pointer text-cyan-600 dark:text-cyan-400">{item.source_ref_count} references</summary><pre className="mt-1 max-w-md overflow-auto rounded bg-slate-50 p-2 text-xs dark:bg-slate-950">{JSON.stringify(item.source_refs, null, 2)}</pre></details></td>
                 </tr>
               ))}</tbody>
             </table>
@@ -852,22 +1636,22 @@ function AnalyticsPanel({ caseId }: { caseId: string }) {
         <div className={cardClass}>
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-semibold">Tower observations — {tower.total_matching} records</h2>
-            <button className={secondaryButton} onClick={() => exportCsv(
+            <button className={compactSecondaryButton} onClick={() => exportCsv(
               `tower-observations-${caseId}.csv`,
               ['timestamp_utc', 'subscriber_id', 'cell_id', 'event_type', 'sector', 'validation_flags', 'interpretation', 'source_ref'],
               tower.observations.map((item) => [item.timestamp_utc, item.subscriber_id, item.cell_id, item.event_type, item.sector, item.validation_flags, item.interpretation, item.source_ref]),
-            )}>Export displayed rows (CSV)</button>
+            )}><Download className="h-3.5 w-3.5" /> Export displayed rows (CSV)</button>
           </div>
-          {tower.total_matching > tower.observations.length && <p className="mb-2 text-xs text-amber-700">Showing first {tower.observations.length} of {tower.total_matching}; narrow the time range.</p>}
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[800px] text-left text-sm">
-              <thead><tr className="border-b text-xs uppercase text-slate-500"><th className="py-2">Time (UTC)</th><th className="py-2">Subscriber</th><th className="py-2">Cell ID</th><th className="py-2">Event</th><th className="py-2">Sector</th><th className="py-2">Source row</th><th className="py-2">Flags</th><th className="py-2">Interpretation</th></tr></thead>
+          {tower.total_matching > tower.observations.length && <p className="mb-2 text-xs text-amber-600 dark:text-amber-400">Showing first {tower.observations.length} of {tower.total_matching}; narrow the time range.</p>}
+          <div className={tableWrapClass}>
+            <table className="w-full min-w-[800px] text-left text-sm tabular-nums">
+              <thead><tr className={tableHeadRowClass}><th className="px-3 py-2.5">Time (UTC)</th><th className="px-3 py-2.5">Subscriber</th><th className="px-3 py-2.5">Cell ID</th><th className="px-3 py-2.5">Event</th><th className="px-3 py-2.5">Sector</th><th className="px-3 py-2.5">Source row</th><th className="px-3 py-2.5">Flags</th><th className="px-3 py-2.5">Interpretation</th></tr></thead>
               <tbody>{tower.observations.map((item, index) => (
-                <tr key={`${item.source_ref.file_id}-${item.source_ref.source_row_num}-${index}`} className="border-b border-slate-100 dark:border-slate-700">
-                  <td className="py-2">{item.timestamp_utc || 'Invalid timestamp'}</td><td className="py-2">{item.subscriber_id || '—'}</td>
-                  <td className="py-2">{item.cell_id || '—'}</td><td className="py-2">{item.event_type || '—'}</td><td className="py-2">{item.sector || '—'}</td>
-                  <td className="py-2 font-mono text-xs">{item.source_ref.file_id}:{item.source_ref.source_row_num}</td><td className="py-2 text-xs">{item.validation_flags.join(', ') || '—'}</td>
-                  <td className="py-2 text-xs">{item.interpretation}</td>
+                <tr key={`${item.source_ref.file_id}-${item.source_ref.source_row_num}-${index}`} className={tableBodyRowClass}>
+                  <td className="px-3 py-2">{item.timestamp_utc || 'Invalid timestamp'}</td><td className="px-3 py-2 font-mono">{item.subscriber_id || '—'}</td>
+                  <td className="px-3 py-2 font-mono">{item.cell_id || '—'}</td><td className="px-3 py-2">{item.event_type || '—'}</td><td className="px-3 py-2">{item.sector || '—'}</td>
+                  <td className="px-3 py-2 font-mono text-xs text-slate-500">{item.source_ref.file_id?.slice(0, 8)}…:{item.source_ref.source_row_num}</td><td className="px-3 py-2 text-xs">{item.validation_flags.join(', ') || '—'}</td>
+                  <td className="px-3 py-2 text-xs text-slate-500">{item.interpretation}</td>
                 </tr>
               ))}</tbody>
             </table>
@@ -890,6 +1674,8 @@ function Limitations({ items }: { items: string[] }) {
 function FindingsPanel({ caseId, canReview }: { caseId: string; canReview: boolean }) {
   const [page, setPage] = useState<FindingsPage | null>(null);
   const [windowSeconds, setWindowSeconds] = useState(300);
+  const [ruleFilter, setRuleFilter] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useState('ALL');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -935,28 +1721,77 @@ function FindingsPanel({ caseId, canReview }: { caseId: string; canReview: boole
     }
   }
 
+  const items = page?.items ?? [];
+  const rules = useMemo(() => Array.from(new Set(items.map((i) => i.rule_code))), [items]);
+  const filtered = items.filter((item) => {
+    if (ruleFilter !== 'ALL' && item.rule_code !== ruleFilter) return false;
+    if (statusFilter !== 'ALL' && item.analyst_status !== statusFilter) return false;
+    return true;
+  });
+
   return (
     <div className="space-y-5">
       {error && <Message>{error}</Message>}
       {notice && <Message kind="info">{notice}</Message>}
       {canReview && (
-        <div className={`${cardClass} flex flex-wrap items-end gap-3`}>
-          <label className="text-sm">Correlation window (seconds)
-            <input className={`${inputClass} mt-1 w-44`} type="number" min={1} max={1800} value={windowSeconds} onChange={(event) => setWindowSeconds(Number(event.target.value))} />
+        <div className={`${cardClass} ${busy ? 'tt-scan-line' : ''} flex flex-wrap items-end gap-3`}>
+          <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Correlation window (seconds)
+            <input className={`${inputClass} mt-1 w-44 tabular-nums`} type="number" min={1} max={1800} value={windowSeconds} onChange={(event) => setWindowSeconds(Number(event.target.value))} />
           </label>
-          <button className={primaryButton} onClick={() => void runCorrelations()} disabled={busy}>{busy ? 'Analyzing…' : 'Run bounded correlation'}</button>
-          <p className="basis-full text-xs text-slate-500">Results are candidate leads, source-linked and subject to human review. Oversized runs are rejected, not truncated.</p>
+          <button className={primaryButton} onClick={() => void runCorrelations()} disabled={busy}>
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <GitCompare className="h-4 w-4" />}
+            {busy ? 'Analyzing…' : 'Run bounded correlation'}
+          </button>
+          <p className="basis-full text-xs text-slate-500">Deterministic leads only — every match links to source file rows and requires human verification.</p>
         </div>
       )}
-      <div className={cardClass}>
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="font-semibold">Findings ({page?.total ?? 0})</h2>
-          <button className={secondaryButton} onClick={() => void reload()}>Refresh</button>
+
+      <div className={`${cardClass} space-y-4`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-semibold">Triage Board ({filtered.length} / {page?.total ?? 0})</h2>
+          <button className={compactSecondaryButton} onClick={() => void reload()}>
+            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+          </button>
         </div>
-        {!page || page.items.length === 0 ? <p className="text-sm text-slate-500">No correlation leads are recorded.</p> : (
+
+        {items.length > 0 && (
+          <div className="flex flex-wrap items-center gap-3 border-y border-slate-200/70 py-3 text-xs dark:border-slate-800">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-mono text-[10px] uppercase text-slate-500">Rule:</span>
+              {['ALL', ...rules].map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  onClick={() => setRuleFilter(r)}
+                  className={ruleFilter === r ? 'rounded bg-cyan-600 px-2 py-1 font-semibold text-white' : compactSecondaryButton}
+                >
+                  {r}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-mono text-[10px] uppercase text-slate-500">Status:</span>
+              {['ALL', 'UNVERIFIED', 'RELEVANT', 'REQUIRES_VERIFICATION', 'NOT_RELEVANT'].map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  onClick={() => setStatusFilter(s)}
+                  className={statusFilter === s ? 'rounded bg-cyan-600 px-2 py-1 font-semibold text-white' : compactSecondaryButton}
+                >
+                  {s.replaceAll('_', ' ')}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {!page || filtered.length === 0 ? (
+          <p className="text-sm text-slate-500">No correlation leads match the current filters.</p>
+        ) : (
           <div className="space-y-3">
-            {page.items.map((finding) => <FindingCard key={finding.finding_id} finding={finding} canReview={canReview} onReview={review} />)}
-            {page.total > page.items.length && <p className="text-xs text-slate-500">Showing the first {page.items.length} findings. Use the API pagination for the remainder.</p>}
+            {filtered.map((finding) => (
+              <FindingCard key={finding.finding_id} finding={finding} canReview={canReview} onReview={review} />
+            ))}
           </div>
         )}
       </div>
@@ -974,23 +1809,42 @@ function FindingCard({
   onReview: (id: string, status: string) => Promise<void>;
 }) {
   return (
-    <article className="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+    <article className={subCardClass}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h3 className="font-semibold">{finding.rule_code}: {finding.primary_entity || '—'} ↔ {finding.secondary_entity || '—'}</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded bg-cyan-500/15 px-2 py-0.5 font-mono text-[11px] font-bold text-cyan-700 dark:text-cyan-300">
+              {finding.rule_code}
+            </span>
+            {finding.time_delta_sec !== null && (
+              <span className="font-mono text-xs text-slate-500">Δ {finding.time_delta_sec}s</span>
+            )}
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-sm font-semibold">
+            <span>{finding.primary_entity || '—'}</span>
+            <ArrowRight className="h-3.5 w-3.5 text-cyan-500" />
+            <span>{finding.secondary_entity || '—'}</span>
+          </div>
           <p className="mt-1 text-xs text-slate-500">{finding.rule_description || finding.confidence_note}</p>
         </div>
-        <span className="rounded-full bg-amber-100 px-2 py-1 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">{finding.analyst_status}</span>
+        <span className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${FINDING_BADGE[finding.analyst_status] || FINDING_BADGE.UNVERIFIED}`}>
+          {finding.analyst_status.replaceAll('_', ' ')}
+        </span>
       </div>
+      {finding.analyst_note && (
+        <p className="mt-2 rounded bg-slate-200/60 px-2.5 py-1.5 text-xs dark:bg-slate-900">
+          <strong>Analyst note:</strong> {finding.analyst_note}
+        </p>
+      )}
       <details className="mt-3 text-xs">
-        <summary className="cursor-pointer font-medium">Source references and caution</summary>
+        <summary className="cursor-pointer font-medium text-cyan-600 dark:text-cyan-400">Source references &amp; forensic caveat</summary>
         <p className="my-2 text-slate-600 dark:text-slate-300">{finding.confidence_note}</p>
-        <pre className="overflow-auto rounded bg-slate-50 p-2 dark:bg-slate-900">{JSON.stringify(finding.source_refs_json, null, 2)}</pre>
+        <pre className="overflow-auto rounded-lg bg-slate-100 p-2.5 dark:bg-slate-900">{JSON.stringify(finding.source_refs_json, null, 2)}</pre>
       </details>
       {canReview && (
         <div className="mt-3 flex flex-wrap gap-2">
           {['RELEVANT', 'REQUIRES_VERIFICATION', 'NOT_RELEVANT'].map((status) => (
-            <button key={status} className={secondaryButton} onClick={() => void onReview(finding.finding_id, status)}>{status.replaceAll('_', ' ')}</button>
+            <button key={status} className={compactSecondaryButton} onClick={() => void onReview(finding.finding_id, status)}>{status.replaceAll('_', ' ')}</button>
           ))}
         </div>
       )}
@@ -1054,27 +1908,52 @@ function ReportsPanel({ caseId, canGenerate }: { caseId: string; canGenerate: bo
       {error && <Message>{error}</Message>}
       {notice && <Message kind="info">{notice}</Message>}
       {canGenerate && (
-        <div className={`${cardClass} flex flex-wrap items-end gap-3`}>
-          <label className="text-sm">Format
-            <select className={`${inputClass} mt-1 w-40`} value={reportType} onChange={(event) => setReportType(event.target.value as 'PDF' | 'XLSX')}>
-              <option value="PDF">PDF</option><option value="XLSX">Excel workbook</option>
-            </select>
-          </label>
-          <button className={primaryButton} onClick={() => void generate()} disabled={busy}>{busy ? 'Building report…' : 'Generate case report'}</button>
-          <p className="basis-full text-xs text-slate-500">Reports include evidence hashes, source-linked finding references, generation metadata and explicit limitations. Downloads are integrity-checked by the server.</p>
+        <div className={`${cardClass} space-y-4`}>
+          <h2 className="font-semibold">Generate Integrity-Verified Case Dossier</h2>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {(
+              [
+                ['PDF', 'PDF Forensic Dossier', 'Formatted case brief with evidence SHA-256 hashes, findings, and limitations.'],
+                ['XLSX', 'Excel Analytical Workbook', 'Multi-sheet spreadsheet export protected against formula injection.'],
+              ] as const
+            ).map(([fmt, title, desc]) => (
+              <button
+                key={fmt}
+                type="button"
+                onClick={() => setReportType(fmt)}
+                className={`rounded-xl border p-4 text-left transition ${
+                  reportType === fmt
+                    ? 'border-cyan-500 bg-cyan-500/10 ring-1 ring-cyan-500/40'
+                    : 'border-slate-200 hover:border-slate-300 dark:border-slate-800 dark:hover:border-slate-700'
+                }`}
+              >
+                <div className="font-semibold">{title}</div>
+                <div className="mt-1 text-xs text-slate-500">{desc}</div>
+              </button>
+            ))}
+          </div>
+          <button className={primaryButton} onClick={() => void generate()} disabled={busy}>
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileCheck2 className="h-4 w-4" />}
+            {busy ? 'Building report…' : `Generate ${reportType} report`}
+          </button>
         </div>
       )}
       <div className={cardClass}>
-        <h2 className="mb-3 font-semibold">Generated reports</h2>
+        <h2 className="mb-3 font-semibold">Sealed Report Artifacts ({reports.length})</h2>
         {reports.length === 0 ? <p className="text-sm text-slate-500">No reports have been generated.</p> : (
           <div className="space-y-3">
             {reports.map((report) => (
-              <article key={report.report_id} className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3 last:border-0 dark:border-slate-700">
+              <article key={report.report_id} className={`${subCardClass} flex flex-wrap items-center justify-between gap-3`}>
                 <div>
-                  <p className="font-medium">{report.report_type} · {new Date(report.generated_at).toLocaleString()}</p>
-                  <p className="break-all font-mono text-xs text-slate-500">{report.report_sha256 || 'No artifact hash available'}</p>
+                  <p className="font-medium">
+                    <span className="mr-2 rounded bg-cyan-500/15 px-2 py-0.5 font-mono text-xs font-semibold text-cyan-700 dark:text-cyan-300">{report.report_type}</span>
+                    {new Date(report.generated_at).toLocaleString()}
+                  </p>
+                  <p className="mt-1 break-all font-mono text-xs text-slate-500">{report.report_sha256 || 'No artifact hash available'}</p>
                 </div>
-                <button className={secondaryButton} disabled={!report.report_sha256} onClick={() => void download(report.report_id, report.report_type)}>Download & verify</button>
+                <button className={compactSecondaryButton} disabled={!report.report_sha256} onClick={() => void download(report.report_id, report.report_type)}>
+                  <Download className="h-3.5 w-3.5" /> Download &amp; verify
+                </button>
               </article>
             ))}
           </div>
@@ -1085,9 +1964,11 @@ function ReportsPanel({ caseId, canGenerate }: { caseId: string; canGenerate: bo
 }
 
 export default function App() {
+  const navigate = useNavigate();
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [checkingSession, setCheckingSession] = useState(true);
-  const [darkMode, setDarkMode] = useState(() => localStorage.getItem('trace-tel-theme') === 'dark');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState(() => localStorage.getItem('trace-tel-theme') !== 'light');
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -1108,10 +1989,11 @@ export default function App() {
       await apiClient.post('/auth/logout');
     } finally {
       setProfile(null);
+      navigate('/', { replace: true });
     }
   }
 
-  if (checkingSession) return <div className="p-8 text-center" role="status">Checking secure session…</div>;
+  if (checkingSession) return <div className="tt-auth-bg flex min-h-screen items-center justify-center text-sm text-slate-300" role="status">Checking secure session…</div>;
   if (!profile) {
     return (
       <Routes>
@@ -1121,21 +2003,33 @@ export default function App() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col">
-      <AppHeader profile={profile} onLogout={() => void logout()} />
-      <main className="flex-1">
-        <Routes>
-          <Route path="/cases" element={<CaseListPage profile={profile} />} />
-          <Route path="/cases/:caseId" element={<CaseDetailPage profile={profile} />} />
-          <Route path="/" element={<Navigate to="/cases" replace />} />
-          <Route path="*" element={<Navigate to="/cases" replace />} />
-        </Routes>
-      </main>
-      <footer className="border-t border-slate-200 px-4 py-3 text-center text-xs text-slate-500 dark:border-slate-700">
-        <button className="underline" onClick={() => setDarkMode((value) => !value)}>Toggle {darkMode ? 'light' : 'dark'} theme</button>
-        <span className="mx-2">·</span>
-        Analytical output is investigative decision support; verify against original evidence.
-      </footer>
+    <div className="tt-shell-bg flex min-h-screen">
+      <SidebarNav
+        profile={profile}
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+      />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <TopCommandBar
+          profile={profile}
+          darkMode={darkMode}
+          onToggleTheme={() => setDarkMode((value) => !value)}
+          onLogout={() => void logout()}
+          onOpenMenu={() => setSidebarOpen(true)}
+        />
+        <main className="flex-1">
+          <Routes>
+            <Route path="/cases" element={<CaseListPage profile={profile} />} />
+            <Route path="/cases/:caseId" element={<CaseDetailPage profile={profile} />} />
+            <Route path="/audit" element={<AuditLogPage />} />
+            <Route path="/" element={<Navigate to="/cases" replace />} />
+            <Route path="*" element={<Navigate to="/cases" replace />} />
+          </Routes>
+        </main>
+        <footer className="border-t border-slate-200/80 bg-white/70 px-4 py-3 text-center text-xs text-slate-500 backdrop-blur dark:border-slate-800/80 dark:bg-[#050b16]/70">
+          TRACE-TEL Air-Gapped Forensic Workstation · Analytical output is investigative decision support; verify against original evidence.
+        </footer>
+      </div>
     </div>
   );
 }

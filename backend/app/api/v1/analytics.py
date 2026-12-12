@@ -11,7 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.service import (
     build_case_summary,
+    build_insights,
+    build_link_graph,
     build_timeline,
+    build_trajectory,
+    compare_subscribers,
     generate_candidate_findings,
     load_case_dataset,
     load_case_datasets,
@@ -21,19 +25,23 @@ from app.analytics.service import (
 )
 from app.core.audit import log_event
 from app.core.rbac import get_current_user, require_case_access, require_min_role
-from app.db.models import Case, CorrelationFinding, EvidenceFile, User
+from app.db.models import Case, CellSiteReference, CorrelationFinding, EvidenceFile, User
 from app.db.session import get_db
 from app.schemas.analytics import (
     AnalyticsSummaryResponse,
+    CompareSubscribersResponse,
     CorrelationFindingResponse,
     CorrelationFindingsPage,
     CorrelationRunRequest,
     CorrelationRunResponse,
     FindingReviewRequest,
+    InsightsResponse,
+    LinkGraphResponse,
     TimelineResponse,
     TopContactsResponse,
     TopIPDRDestinationsResponse,
     TowerObservationsResponse,
+    TrajectoryResponse,
 )
 
 router = APIRouter(
@@ -435,3 +443,163 @@ async def review_correlation_finding(
     )
     await db.flush()
     return CorrelationFindingResponse.model_validate(finding)
+
+
+@router.get("/insights", response_model=InsightsResponse)
+async def get_case_insights(
+    case_id: uuid.UUID,
+    subscriber_id: str | None = Query(default=None, min_length=1, max_length=50),
+    gap_hours: float = Query(default=12.0, ge=1.0, le=720.0),
+    short_call_sec: int = Query(default=15, ge=1, le=120),
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> InsightsResponse:
+    start_utc, end_utc = _validate_time_range(start_utc, end_utc)
+    datasets = await load_case_datasets(db, case_id)
+    result = build_insights(
+        datasets,
+        subscriber_id=subscriber_id,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        gap_hours=gap_hours,
+        short_call_sec=short_call_sec,
+    )
+    await _audit_analytics_read(
+        db,
+        current_user,
+        case_id,
+        "ANALYTICS_INSIGHTS_VIEW",
+        {"subscriber_filter": subscriber_id is not None},
+    )
+    return InsightsResponse(**result)
+
+
+@router.get("/graph", response_model=LinkGraphResponse)
+async def get_case_link_graph(
+    case_id: uuid.UUID,
+    subscriber_id: str | None = Query(default=None, min_length=1, max_length=50),
+    max_nodes: int = Query(default=80, ge=10, le=150),
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> LinkGraphResponse:
+    start_utc, end_utc = _validate_time_range(start_utc, end_utc)
+    datasets = await load_case_datasets(db, case_id)
+    sim_rows = await db.execute(
+        select(CorrelationFinding.primary_entity).where(
+            CorrelationFinding.case_id == case_id,
+            CorrelationFinding.rule_code == "SIM_SWAP_CANDIDATE",
+        )
+    )
+    sim_swap_imeis = {row[0] for row in sim_rows.all() if row[0]}
+    graph = build_link_graph(
+        datasets,
+        subscriber_id=subscriber_id,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        sim_swap_imeis=sim_swap_imeis,
+        max_nodes=max_nodes,
+    )
+    await _audit_analytics_read(
+        db,
+        current_user,
+        case_id,
+        "ANALYTICS_LINK_GRAPH_VIEW",
+        {"node_count": len(graph["nodes"]), "edge_count": len(graph["edges"])},
+    )
+    return LinkGraphResponse(**graph)
+
+
+@router.get("/compare", response_model=CompareSubscribersResponse)
+async def compare_case_subscribers(
+    case_id: uuid.UUID,
+    subscribers: str = Query(..., min_length=1, max_length=300),
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> CompareSubscribersResponse:
+    start_utc, end_utc = _validate_time_range(start_utc, end_utc)
+    parsed = [item.strip() for item in subscribers.split(",") if item.strip()]
+    unique_subs = list(dict.fromkeys(parsed))
+    if len(unique_subs) < 2 or len(unique_subs) > 5:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide between 2 and 5 distinct subscriber identifiers separated by commas.",
+        )
+    datasets = await load_case_datasets(db, case_id)
+    result = compare_subscribers(
+        datasets,
+        unique_subs,
+        start_utc=start_utc,
+        end_utc=end_utc,
+    )
+    await _audit_analytics_read(
+        db,
+        current_user,
+        case_id,
+        "ANALYTICS_COMPARE_VIEW",
+        {"subscriber_count": len(unique_subs)},
+    )
+    return CompareSubscribersResponse(**result)
+
+
+@router.get("/trajectory", response_model=TrajectoryResponse)
+async def get_case_trajectory(
+    case_id: uuid.UUID,
+    subscriber_id: str | None = Query(default=None, min_length=1, max_length=50),
+    limit: int = Query(default=500, ge=1, le=2000),
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> TrajectoryResponse:
+    start_utc, end_utc = _validate_time_range(start_utc, end_utc)
+    datasets = await load_case_datasets(db, case_id)
+    site_rows = await db.execute(
+        select(CellSiteReference)
+        .join(
+            EvidenceFile,
+            CellSiteReference.source_evidence_file_id == EvidenceFile.file_id,
+        )
+        .where(EvidenceFile.case_id == case_id)
+        .order_by(CellSiteReference.cell_id_norm)
+    )
+    cell_sites = [
+        {
+            "cell_id_norm": site.cell_id_norm,
+            "latitude": site.latitude,
+            "longitude": site.longitude,
+            "azimuth_deg": site.azimuth_deg,
+            "beamwidth_deg": site.beamwidth_deg,
+            "estimated_range_m": site.estimated_range_m,
+            "operator": site.operator,
+            "site_address": site.site_address,
+            "verification_status": site.verification_status,
+            "source_provenance": site.source_provenance,
+        }
+        for site in site_rows.scalars().all()
+    ]
+    result = build_trajectory(
+        datasets,
+        cell_sites=cell_sites,
+        subscriber_id=subscriber_id,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        limit=limit,
+    )
+    await _audit_analytics_read(
+        db,
+        current_user,
+        case_id,
+        "ANALYTICS_TRAJECTORY_VIEW",
+        {"point_count": len(result["points"]), "site_count": len(result["cell_sites"])},
+    )
+    return TrajectoryResponse(**result)
