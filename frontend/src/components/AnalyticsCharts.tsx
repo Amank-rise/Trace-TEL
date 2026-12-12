@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
-import { Activity, Clock, Loader2, Moon, PhoneOff, Zap } from 'lucide-react';
+import { Activity, Clock, Loader2, Moon, PhoneOff, X, Zap } from 'lucide-react';
 import { apiClient, errorMessage, type InsightsResult } from '../lib/api';
 import {
   cardClass,
-  compactSecondaryButton,
   dangerAlertClass,
   inputClass,
   primaryButton,
@@ -13,6 +12,11 @@ import {
   tableHeadRowClass,
   tableWrapClass,
 } from '../lib/ui';
+import {
+  buildTimeRangeParams,
+  formatLocalRangeLabel,
+  TimeRangeInputs,
+} from './TimeRangeInputs';
 
 function useEChart(option: echarts.EChartsCoreOption | null, onClickBar?: (name: string) => void) {
   const ref = useRef<HTMLDivElement | null>(null);
@@ -43,13 +47,21 @@ function useEChart(option: echarts.EChartsCoreOption | null, onClickBar?: (name:
 export function AnalyticsCharts({
   caseId,
   initialSubscriber = '',
+  initialStartTime = '',
+  initialEndTime = '',
+  onTimeRangeChange,
   onInspectSubscriber,
 }: {
   caseId: string;
   initialSubscriber?: string;
+  initialStartTime?: string;
+  initialEndTime?: string;
+  onTimeRangeChange?: (startTime: string, endTime: string) => void;
   onInspectSubscriber?: (sub: string) => void;
 }) {
   const [subscriber, setSubscriber] = useState(initialSubscriber);
+  const [startTime, setStartTime] = useState(initialStartTime);
+  const [endTime, setEndTime] = useState(initialEndTime);
   const [gapHours, setGapHours] = useState(12);
   const [shortSec, setShortSec] = useState(15);
   const [selectedHour, setSelectedHour] = useState<string | null>(null);
@@ -57,17 +69,31 @@ export function AnalyticsCharts({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  async function load(subOverride?: string) {
+  function updateTimeRange(nextStart: string, nextEnd: string) {
+    setStartTime(nextStart);
+    setEndTime(nextEnd);
+    onTimeRangeChange?.(nextStart, nextEnd);
+  }
+
+  async function load(opts?: {
+    subscriber?: string;
+    startTime?: string;
+    endTime?: string;
+  }) {
     setLoading(true);
     setError('');
     setSelectedHour(null);
-    const targetSub = (subOverride ?? subscriber).trim();
+    const targetSub = (opts?.subscriber ?? subscriber).trim();
+    const targetStart = opts?.startTime ?? startTime;
+    const targetEnd = opts?.endTime ?? endTime;
     try {
+      const timeParams = buildTimeRangeParams(targetStart, targetEnd);
       const { data } = await apiClient.get<InsightsResult>(
         `/cases/${caseId}/analytics/insights`,
         {
           params: {
             ...(targetSub ? { subscriber_id: targetSub } : {}),
+            ...timeParams,
             gap_hours: gapHours,
             short_call_sec: shortSec,
           },
@@ -82,7 +108,11 @@ export function AnalyticsCharts({
   }
 
   useEffect(() => {
-    void load(initialSubscriber);
+    void load({
+      subscriber: initialSubscriber,
+      startTime: initialStartTime,
+      endTime: initialEndTime,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [caseId]);
 
@@ -208,57 +238,88 @@ export function AnalyticsCharts({
           e.preventDefault();
           void load();
         }}
-        className={`${cardClass} grid gap-3 md:grid-cols-4 md:items-end`}
+        className={`${cardClass} space-y-3`}
       >
-        <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-          Subscriber (optional — blank = whole case)
-          <input
-            className={`${inputClass} mt-1 font-mono`}
-            placeholder="+919876543210"
-            value={subscriber}
-            onChange={(e) => setSubscriber(e.target.value)}
+        <div className="grid gap-3 md:grid-cols-3 md:items-end">
+          <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+            Subscriber (optional — blank = whole case)
+            <input
+              className={`${inputClass} mt-1 font-mono`}
+              placeholder="+919876543210"
+              value={subscriber}
+              onChange={(e) => setSubscriber(e.target.value)}
+            />
+          </label>
+          <TimeRangeInputs
+            startTime={startTime}
+            endTime={endTime}
+            onStartChange={(val) => updateTimeRange(val, endTime)}
+            onEndChange={(val) => updateTimeRange(startTime, val)}
           />
-        </label>
-        <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-          Silent gap threshold (hours)
-          <input
-            className={`${inputClass} mt-1 tabular-nums`}
-            type="number"
-            min={1}
-            max={720}
-            value={gapHours}
-            onChange={(e) => setGapHours(Number(e.target.value))}
-          />
-        </label>
-        <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-          Short call threshold (sec)
-          <input
-            className={`${inputClass} mt-1 tabular-nums`}
-            type="number"
-            min={1}
-            max={120}
-            value={shortSec}
-            onChange={(e) => setShortSec(Number(e.target.value))}
-          />
-        </label>
-        <div className="flex gap-2">
-          <button className={`${primaryButton} flex-1`} disabled={loading}>
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Activity className="h-4 w-4" />}
-            {loading ? 'Loading…' : 'Refresh insights'}
-          </button>
-          {subscriber && (
-            <button
-              type="button"
-              className={secondaryButton}
-              onClick={() => {
-                setSubscriber('');
-                void load('');
-              }}
-            >
-              All
-            </button>
-          )}
         </div>
+        <div className="grid gap-3 md:grid-cols-3 md:items-end">
+          <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+            Silent gap threshold (hours)
+            <input
+              className={`${inputClass} mt-1 tabular-nums`}
+              type="number"
+              min={1}
+              max={720}
+              value={gapHours}
+              onChange={(e) => setGapHours(Number(e.target.value))}
+            />
+          </label>
+          <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+            Short call threshold (sec)
+            <input
+              className={`${inputClass} mt-1 tabular-nums`}
+              type="number"
+              min={1}
+              max={120}
+              value={shortSec}
+              onChange={(e) => setShortSec(Number(e.target.value))}
+            />
+          </label>
+          <div className="flex flex-wrap gap-2">
+            <button className={`${primaryButton} flex-1`} disabled={loading}>
+              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Activity className="h-4 w-4" />}
+              {loading ? 'Loading…' : 'Refresh insights'}
+            </button>
+            {(startTime || endTime) && (
+              <button
+                type="button"
+                className={secondaryButton}
+                onClick={() => {
+                  updateTimeRange('', '');
+                  void load({ startTime: '', endTime: '' });
+                }}
+              >
+                <X className="h-3.5 w-3.5" />
+                Clear time
+              </button>
+            )}
+            {subscriber && (
+              <button
+                type="button"
+                className={secondaryButton}
+                onClick={() => {
+                  setSubscriber('');
+                  void load({ subscriber: '' });
+                }}
+              >
+                All
+              </button>
+            )}
+          </div>
+        </div>
+        {(startTime || endTime) && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-slate-200/70 pt-2.5 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-300">
+            <span className="rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
+              Time filter (local): {formatLocalRangeLabel(startTime, endTime)}
+            </span>
+            <span className="text-slate-500">Converted to UTC when querying charts and pattern detectors.</span>
+          </div>
+        )}
       </form>
 
       {insights && (
@@ -413,7 +474,6 @@ export function AnalyticsCharts({
           <ul className="list-disc space-y-1 pl-5 text-xs text-slate-500">
             {insights.limitations.map((item) => <li key={item}>{item}</li>)}
           </ul>
-          <span className="sr-only">{compactSecondaryButton}</span>
         </>
       )}
     </div>

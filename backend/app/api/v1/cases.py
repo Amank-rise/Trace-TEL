@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.core.audit import log_event
 from app.core.rbac import get_current_user, require_case_access, require_min_role
 from app.db.models import AnalystNote, Case, CaseMember, User
@@ -110,7 +111,10 @@ async def list_cases(
     ADMIN and SUPERVISOR see all cases.
     Other roles see only cases they are members of.
     """
-    if current_user.role in ("ADMIN", "SUPERVISOR"):
+    has_global_case_visibility = current_user.role == "SUPERVISOR" or (
+        current_user.role == "ADMIN" and not settings.STRICT_ADMIN_CASE_ISOLATION
+    )
+    if has_global_case_visibility:
         result = await db.execute(select(Case).order_by(Case.created_at.desc()))
         cases = result.scalars().all()
     else:

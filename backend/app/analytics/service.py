@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import EvidenceFile
+from app.ingestion.parquet_writer import read_parquet_file
 
 SUPPORTED_DATASETS = ("CDR", "IPDR", "TOWER")
 
@@ -50,7 +51,7 @@ async def load_case_dataset(
                 ),
             )
         try:
-            frames.append(pl.read_parquet(parquet_path))
+            frames.append(read_parquet_file(parquet_path, case_id))
         except Exception as exc:
             raise HTTPException(
                 status_code=500,

@@ -14,17 +14,35 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import log_event
+from app.core.mfa import (
+    build_otpauth_uri,
+    delete_mfa_record,
+    generate_totp_secret,
+    get_mfa_record,
+    save_mfa_record,
+    verify_totp_code,
+)
 from app.core.rbac import get_current_user
 from app.core.security import (
+    _extract_token_jti_exp,
+    check_rate_limit,
     create_access_token,
     create_refresh_token,
     decode_token,
+    revoke_token,
     verify_password,
 )
 from app.config import settings
 from app.db.models import User
 from app.db.session import get_db
-from app.schemas.auth import LoginRequest, RefreshResponse, TokenResponse
+from app.schemas.auth import (
+    LoginRequest,
+    MfaCodeRequest,
+    MfaSetupResponse,
+    MfaStatusResponse,
+    RefreshResponse,
+    TokenResponse,
+)
 
 router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
 
@@ -61,12 +79,12 @@ def _clear_auth_cookies(response: Response) -> None:
 
 
 def _get_client_ip(request: Request) -> str | None:
-    forwarded_for = request.headers.get("X-Forwarded-For")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
-    if request.client:
-        return request.client.host
-    return None
+    peer_ip = request.client.host if request.client else None
+    if peer_ip and peer_ip in settings.TRUSTED_PROXY_IPS:
+        forwarded_for = request.headers.get("X-Forwarded-For")
+        if forwarded_for:
+            return forwarded_for.split(",")[0].strip()
+    return peer_ip
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +112,23 @@ async def login(
     - Every attempt is recorded in ``audit_logs``.
     """
     client_ip = _get_client_ip(request)
+    rate_key = f"login:{client_ip or 'unknown'}"
+    if not check_rate_limit(rate_key, settings.LOGIN_RATE_LIMIT_PER_MINUTE, window_seconds=60):
+        await log_event(
+            db=db,
+            action_type="LOGIN_RATE_LIMITED",
+            outcome="DENIED",
+            actor_username=body.username,
+            client_ip=client_ip,
+            target_resource="/api/v1/auth/login",
+            context={"reason": "ip_rate_limit_exceeded"},
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many login attempts from this IP. Please wait one minute and retry.",
+            headers={"Retry-After": "60"},
+        )
 
     # ------------------------------------------------------------------
     # Fetch user
@@ -162,6 +197,28 @@ async def login(
     # ------------------------------------------------------------------
     if not verify_password(user.password_hash, body.password):
         await _fail("Invalid username or password.")
+
+    mfa_record = get_mfa_record(user.user_id)
+    if mfa_record and mfa_record.get("enabled"):
+        if not body.totp_code:
+            await log_event(
+                db=db,
+                action_type="LOGIN_MFA_REQUIRED",
+                outcome="DENIED",
+                actor_id=user.user_id,
+                actor_username=user.username,
+                actor_role=user.role,
+                client_ip=client_ip,
+                target_resource="/api/v1/auth/login",
+                context={},
+            )
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="MFA_REQUIRED",
+            )
+        if not verify_totp_code(mfa_record["secret"], body.totp_code):
+            await _fail("Invalid 2FA authenticator code.")
 
     # ------------------------------------------------------------------
     # Success — reset lockout state, issue tokens
@@ -234,6 +291,9 @@ async def refresh_tokens(
             detail="Invalid token type. Expected refresh token.",
         )
 
+    # Rotate refresh token as single-use by revoking the consumed jti immediately
+    revoke_token(payload.get("jti"), payload.get("exp"))
+
     token_data = {
         "sub": payload["sub"],
         "username": payload.get("username"),
@@ -245,6 +305,23 @@ async def refresh_tokens(
     _set_auth_cookies(response, new_access, new_refresh)
 
     client_ip = _get_client_ip(request)
+    rate_key = f"login:{client_ip or 'unknown'}"
+    if not check_rate_limit(rate_key, settings.LOGIN_RATE_LIMIT_PER_MINUTE, window_seconds=60):
+        await log_event(
+            db=db,
+            action_type="LOGIN_RATE_LIMITED",
+            outcome="DENIED",
+            actor_username=body.username,
+            client_ip=client_ip,
+            target_resource="/api/v1/auth/login",
+            context={"reason": "ip_rate_limit_exceeded"},
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many login attempts from this IP. Please wait one minute and retry.",
+            headers={"Retry-After": "60"},
+        )
     await log_event(
         db=db,
         action_type="TOKEN_REFRESH",
@@ -277,9 +354,31 @@ async def logout(
     """
     Clear both HttpOnly auth cookies and write a LOGOUT event to the audit log.
     """
+    for cookie_name in ("access_token", "refresh_token"):
+        raw_token = request.cookies.get(cookie_name)
+        if raw_token:
+            jti, exp = _extract_token_jti_exp(raw_token)
+            revoke_token(jti, exp)
     _clear_auth_cookies(response)
 
     client_ip = _get_client_ip(request)
+    rate_key = f"login:{client_ip or 'unknown'}"
+    if not check_rate_limit(rate_key, settings.LOGIN_RATE_LIMIT_PER_MINUTE, window_seconds=60):
+        await log_event(
+            db=db,
+            action_type="LOGIN_RATE_LIMITED",
+            outcome="DENIED",
+            actor_username=body.username,
+            client_ip=client_ip,
+            target_resource="/api/v1/auth/login",
+            context={"reason": "ip_rate_limit_exceeded"},
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many login attempts from this IP. Please wait one minute and retry.",
+            headers={"Retry-After": "60"},
+        )
     await log_event(
         db=db,
         action_type="LOGOUT",
@@ -291,3 +390,96 @@ async def logout(
         target_resource="/api/v1/auth/logout",
         context={},
     )
+
+
+# ---------------------------------------------------------------------------
+# TOTP 2FA endpoints
+# ---------------------------------------------------------------------------
+@router.get("/mfa/status", response_model=MfaStatusResponse)
+async def mfa_status(
+    current_user: User = Depends(get_current_user),
+) -> MfaStatusResponse:
+    record = get_mfa_record(current_user.user_id)
+    return MfaStatusResponse(enabled=bool(record and record.get("enabled")))
+
+
+@router.post("/mfa/setup", response_model=MfaSetupResponse)
+async def mfa_setup(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> MfaSetupResponse:
+    secret = generate_totp_secret()
+    save_mfa_record(current_user.user_id, secret=secret, enabled=False)
+    await log_event(
+        db=db,
+        action_type="MFA_SETUP_INITIATED",
+        outcome="SUCCESS",
+        actor_id=current_user.user_id,
+        actor_username=current_user.username,
+        actor_role=current_user.role,
+        client_ip=_get_client_ip(request),
+        target_resource="/api/v1/auth/mfa/setup",
+        context={},
+    )
+    return MfaSetupResponse(
+        secret=secret,
+        otpauth_uri=build_otpauth_uri(current_user.username, secret),
+    )
+
+
+@router.post("/mfa/verify", response_model=MfaStatusResponse)
+async def mfa_verify_enable(
+    body: MfaCodeRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> MfaStatusResponse:
+    record = get_mfa_record(current_user.user_id)
+    if not record or not record.get("secret"):
+        raise HTTPException(
+            status_code=400, detail="Run MFA setup first to generate a secret key."
+        )
+    if not verify_totp_code(record["secret"], body.code):
+        raise HTTPException(status_code=400, detail="Invalid 6-digit authenticator code.")
+    save_mfa_record(current_user.user_id, secret=record["secret"], enabled=True)
+    await log_event(
+        db=db,
+        action_type="MFA_ENABLED",
+        outcome="SUCCESS",
+        actor_id=current_user.user_id,
+        actor_username=current_user.username,
+        actor_role=current_user.role,
+        client_ip=_get_client_ip(request),
+        target_resource="/api/v1/auth/mfa/verify",
+        context={},
+    )
+    return MfaStatusResponse(enabled=True)
+
+
+@router.post("/mfa/disable", response_model=MfaStatusResponse)
+async def mfa_disable(
+    body: MfaCodeRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> MfaStatusResponse:
+    record = get_mfa_record(current_user.user_id)
+    if not record or not record.get("enabled"):
+        delete_mfa_record(current_user.user_id)
+        return MfaStatusResponse(enabled=False)
+    if not verify_totp_code(record["secret"], body.code):
+        raise HTTPException(status_code=400, detail="Invalid 6-digit authenticator code.")
+    delete_mfa_record(current_user.user_id)
+    await log_event(
+        db=db,
+        action_type="MFA_DISABLED",
+        outcome="SUCCESS",
+        actor_id=current_user.user_id,
+        actor_username=current_user.username,
+        actor_role=current_user.role,
+        client_ip=_get_client_ip(request),
+        target_resource="/api/v1/auth/mfa/disable",
+        context={},
+    )
+    return MfaStatusResponse(enabled=False)

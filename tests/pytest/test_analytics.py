@@ -680,3 +680,105 @@ def test_correlation_run_refuses_oversized_input_instead_of_truncating():
 
     with pytest.raises(ValueError, match="more than 10,000"):
         generate_candidate_findings(datasets, max_records=0)
+
+
+def test_insights_and_link_graph_respect_time_range_filter():
+    datasets = {
+        "CDR": pl.DataFrame(
+            [
+                {
+                    "a_party_norm": "SUB-1",
+                    "b_party_norm": "EARLY",
+                    "imei_norm": "IMEI-1",
+                    "first_cell_id_norm": "Cell_1",
+                    "start_time_utc": "2024-11-15T09:00:00+00:00",
+                    "call_type": "VOICE_MOC",
+                    "duration_sec": 30,
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 1,
+                },
+                {
+                    "a_party_norm": "SUB-1",
+                    "b_party_norm": "IN-WINDOW",
+                    "imei_norm": "IMEI-1",
+                    "first_cell_id_norm": "Cell_2",
+                    "start_time_utc": "2024-11-15T12:30:00+00:00",
+                    "call_type": "VOICE_MOC",
+                    "duration_sec": 45,
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 2,
+                },
+                {
+                    "a_party_norm": "SUB-1",
+                    "b_party_norm": "LATE",
+                    "imei_norm": "IMEI-1",
+                    "first_cell_id_norm": "Cell_3",
+                    "start_time_utc": "2024-11-15T18:00:00+00:00",
+                    "call_type": "VOICE_MOC",
+                    "duration_sec": 20,
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 3,
+                },
+            ]
+        ),
+        "IPDR": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "SUB-1",
+                    "dst_ip": "1.1.1.1",
+                    "protocol": "TCP",
+                    "bytes_uplink": 50,
+                    "bytes_downlink": 50,
+                    "session_start_utc": "2024-11-15T12:45:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "ipdr-1",
+                    "source_row_num": 1,
+                },
+                {
+                    "subscriber_id_norm": "SUB-1",
+                    "dst_ip": "8.8.8.8",
+                    "protocol": "UDP",
+                    "bytes_uplink": 50,
+                    "bytes_downlink": 50,
+                    "session_start_utc": "2024-11-15T20:00:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "ipdr-1",
+                    "source_row_num": 2,
+                },
+            ]
+        ),
+        "TOWER": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "SUB-1",
+                    "cell_id_norm": "Cell_2",
+                    "event_time_utc": "2024-11-15T12:35:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "tower-1",
+                    "source_row_num": 1,
+                }
+            ]
+        ),
+    }
+
+    start = datetime(2024, 11, 15, 12, 0, tzinfo=timezone.utc)
+    end = datetime(2024, 11, 15, 13, 0, tzinfo=timezone.utc)
+
+    insights = build_insights(
+        datasets, subscriber_id="SUB-1", start_utc=start, end_utc=end
+    )
+    assert insights["night_activity"]["total_cdr_count"] == 1
+    assert [p["protocol"] for p in insights["ipdr_protocols"]] == ["TCP"]
+
+    graph = build_link_graph(
+        datasets, subscriber_id="SUB-1", start_utc=start, end_utc=end
+    )
+    node_ids = {n["id"] for n in graph["nodes"]}
+    assert "SUB:IN-WINDOW" in node_ids
+    assert "SUB:EARLY" not in node_ids
+    assert "SUB:LATE" not in node_ids
+    assert "IP:1.1.1.1" in node_ids
+    assert "IP:8.8.8.8" not in node_ids

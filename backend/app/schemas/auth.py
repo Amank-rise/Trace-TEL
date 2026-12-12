@@ -17,6 +17,20 @@ from pydantic import BaseModel, Field, field_validator
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=100)
     password: str = Field(..., min_length=1)
+    totp_code: Optional[str] = Field(default=None, max_length=12)
+
+
+class MfaStatusResponse(BaseModel):
+    enabled: bool
+
+
+class MfaSetupResponse(BaseModel):
+    secret: str
+    otpauth_uri: str
+
+
+class MfaCodeRequest(BaseModel):
+    code: str = Field(..., min_length=6, max_length=12)
 
 
 class TokenResponse(BaseModel):

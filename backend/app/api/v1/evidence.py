@@ -27,16 +27,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.audit import log_event
-from app.core.rbac import get_current_user, require_case_access, require_min_role
+from app.core.privacy import mask_analytics_data, should_mask_pii
+from app.core.rbac import (
+    get_current_user,
+    get_user_case_role,
+    require_case_access,
+    require_min_role,
+)
 from app.db.models import CellSiteReference, EvidenceFile, ParserTemplate, User
 from app.db.session import get_db
 from app.ingestion.file_validator import validate_and_hash_upload
 from app.ingestion.cell_site import normalize_cell_site_rows
 from app.ingestion.fuzzy_mapper import ColumnMapping, canonical_fields, map_columns
 from app.ingestion.normaliser import normalise_dataframe
-from app.ingestion.parquet_writer import get_parquet_paths, write_parquet
+from app.ingestion.parquet_writer import get_parquet_paths, read_parquet_file, write_parquet
 from app.ingestion.preamble_detector import detect_header_row
-from app.ingestion.vault_writer import write_to_vault
+from app.ingestion.vault_writer import read_vault_bytes, write_to_vault
 from app.schemas.evidence import (
     CellSiteListResponse,
     CellSiteResponse,
@@ -513,13 +519,8 @@ async def mapping_preview(
     if ef is None:
         raise HTTPException(status_code=404, detail="Evidence file not found.")
 
-    # Read vault file to re-derive mappings and sample rows
-    from pathlib import Path
-    vault_path = Path(ef.vault_storage_path)
-    if not vault_path.exists():
-        raise HTTPException(status_code=500, detail="Vault file missing.")
-
-    content = vault_path.read_bytes()
+    # Read vault file (transparently decrypted if at-rest encryption is active)
+    content = read_vault_bytes(ef.vault_storage_path, case_id)
     file_type = "xlsx" if content[:4] == b"PK\x03\x04" else "csv"
     parser_template: ParserTemplate | None = None
     if ef.template_id is not None:
@@ -592,12 +593,7 @@ async def confirm_mapping(
         )
 
     # Read vault file (immutable — never re-written)
-    from pathlib import Path
-    vault_path = Path(ef.vault_storage_path)
-    if not vault_path.exists():
-        raise HTTPException(status_code=500, detail="Vault file missing.")
-
-    content = vault_path.read_bytes()
+    content = read_vault_bytes(ef.vault_storage_path, case_id)
     file_type = "xlsx" if content[:4] == b"PK\x03\x04" else "csv"
     parser_template: ParserTemplate | None = None
     if ef.template_id is not None:
@@ -806,7 +802,7 @@ async def get_raw_row(
     if not parquet_path.exists():
         raise HTTPException(status_code=404, detail="Parquet file not found.")
 
-    df = pl.read_parquet(str(parquet_path))
+    df = read_parquet_file(parquet_path, case_id)
 
     matching = df.filter(pl.col("source_row_num") == row_num)
     if matching.is_empty():
@@ -817,9 +813,14 @@ async def get_raw_row(
 
     raw_json_str = matching["raw_row_json"][0]
     try:
-        return json.loads(raw_json_str)
+        parsed_raw = json.loads(raw_json_str)
     except (json.JSONDecodeError, TypeError):
         return {"raw_row_json": raw_json_str}
+    if settings.MASK_PII_FOR_VIEWERS:
+        case_role = await get_user_case_role(db, current_user, case_id)
+        if should_mask_pii(current_user.role, case_role):
+            return mask_analytics_data(parsed_raw, mask=True)
+    return parsed_raw
 
 
 # ---------------------------------------------------------------------------

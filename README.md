@@ -188,8 +188,10 @@ chmod +x scripts/export_offline_bundle.sh
 ## Security Notes
 
 - **CORS:** Only `localhost` origins are permitted. The wildcard (`*`) is explicitly forbidden.
-- **JWT:** A configured, non-placeholder secret is required. Access tokens last 15 minutes; refresh tokens last 7 days. Cookies are `HttpOnly; SameSite=Strict`; `AUTH_COOKIE_SECURE` must be `true` behind HTTPS. For loopback-only HTTP development, explicitly set it to `false`.
-- **Bootstrap:** No default admin password is provided. Set a unique `INITIAL_ADMIN_PASSWORD` before starting with an empty database.
+- **JWT & Session Revocation:** A configured, non-placeholder secret is required. Access tokens last 15 minutes; refresh tokens last 7 days and rotate single-use. Logout and refresh immediately revoke `jti` tokens; login attempts are IP rate-limited and accounts lock after repeated failures. Cookies are `HttpOnly; SameSite=Strict`; `AUTH_COOKIE_SECURE` must be `true` behind HTTPS (only set `false` for loopback HTTP development).
+- **2FA & PII Protection:** Optional offline RFC 6238 TOTP two-factor authentication (`/auth/mfa/*`), role-based PII masking for `AUDITOR`/`VIEWER` roles (`MASK_PII_FOR_VIEWERS`), configurable admin case isolation (`STRICT_ADMIN_CASE_ISOLATION`), and export approval gates (`REQUIRE_SUPERVISOR_EXPORT`).
+- **Encryption at Rest & TLS:** When `ENCRYPT_AT_REST=true`, uploaded vault evidence, normalized Parquet files, MFA secrets, and generated report artifacts are sealed with AES-256-GCM bound to each case ID. Offline TLS certificate generation (`scripts/generate_local_tls.sh`) and HTTPS Nginx config (`frontend/nginx-tls.conf`) plus CSP/security headers and `Cache-Control: no-store` protect browser traffic.
+- **Bootstrap:** No default admin password is provided. Set a unique `INITIAL_ADMIN_PASSWORD` before starting with an empty database. API docs (`/api/docs`) are disabled by default (`EXPOSE_API_DOCS=false`).
 - **Network isolation:** Docker Compose binds published ports to `127.0.0.1`. Services use an internal application network plus a host-access bridge with outbound masquerading disabled.
 - **Audit log:** SHA-256 hash-chained, append-only. PostgreSQL trigger prevents any `UPDATE`/`DELETE` on forensic tables.
 - **Evidence vault:** Original uploaded files are stored immutably; never modified after write.
@@ -240,7 +242,7 @@ npx playwright test ../tests/playwright/
 | 6 — Correlation Engine | In progress | Five deterministic source-linked rules, triage filters, and analyst review APIs exist; live database concurrency testing remains |
 | 7 — Responsive UI | In progress | Split-screen radar login, tactical sidebar shell, drag-and-drop evidence & cell-site intake, Intel Studio (ECharts, Cytoscape, offline MapLibre GL, IMEI Tracker, tower-dump comparison, Compare), Correlation Triage, Case Logbook, Audit Chain UI, one-click demo loader, and report downloads are implemented; browser E2E acceptance testing remains |
 | 8 — Report Generator | In progress | Persisted PDF/XLSX artifacts, manifests, atomic storage, and hash-verified authorized downloads exist; live PostgreSQL and Docker PDF validation remain |
-| 9 — Test Suite | In progress | 120 backend tests pass; frontend TypeScript/Vite build passes; local PostgreSQL 16 migration, WeasyPrint PDF, and HTTP endpoints verified; Playwright browser E2E, adversarial, and performance validation remain |
+| 9 — Test Suite | In progress | 134 backend tests pass; frontend TypeScript/Vite build passes; local PostgreSQL 16 migration, WeasyPrint PDF, and HTTP endpoints verified; Chrome interactive QA passed across all views; Playwright browser E2E, adversarial, and performance validation remain |
 | 10 — Documentation | In progress | Data caveats, report handling, and current implementation limits are documented; complete user and handover guides remain |
 
 ---

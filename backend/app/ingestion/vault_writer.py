@@ -22,8 +22,25 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.crypto import decrypt_at_rest, encrypt_at_rest
 from app.db.models import EvidenceFile
 from app.config import settings
+
+
+def read_vault_bytes(vault_storage_path: str | Path, case_id: uuid.UUID | str) -> bytes:
+    """Read and transparently decrypt a vault evidence file bound to *case_id*."""
+    vault_path = Path(vault_storage_path)
+    if not vault_path.exists():
+        raise HTTPException(status_code=500, detail="Vault file missing.")
+    try:
+        return decrypt_at_rest(
+            vault_path.read_bytes(), aad=str(case_id).encode("utf-8")
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Vault file failed at-rest integrity verification.",
+        ) from exc
 
 
 async def write_to_vault(
@@ -101,13 +118,16 @@ async def write_to_vault(
         )
 
     created = False
+    case_aad = str(case_id).encode("utf-8")
+    stored_bytes = encrypt_at_rest(content_bytes, aad=case_aad)
     try:
         with vault_path.open("xb") as vault_file:
             created = True
-            vault_file.write(content_bytes)
+            vault_file.write(stored_bytes)
 
-        # Re-verify SHA-256 of the bytes on disk before creating the DB row.
-        written_sha256 = hashlib.sha256(vault_path.read_bytes()).hexdigest()
+        # Re-verify SHA-256 of the plaintext bytes after reading back from disk.
+        readback = decrypt_at_rest(vault_path.read_bytes(), aad=case_aad)
+        written_sha256 = hashlib.sha256(readback).hexdigest()
         if written_sha256 != sha256_hash:
             raise HTTPException(
                 status_code=500,

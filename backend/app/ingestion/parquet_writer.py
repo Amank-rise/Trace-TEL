@@ -9,6 +9,7 @@ Directories are created on first use.
 """
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 import uuid
@@ -16,6 +17,7 @@ import uuid
 import polars as pl
 
 from app.config import settings
+from app.core.crypto import decrypt_at_rest, encrypt_at_rest
 
 
 def write_parquet(
@@ -52,7 +54,13 @@ def write_parquet(
         f".{output_path.name}.{uuid.uuid4().hex}.tmp"
     )
     try:
-        df.write_parquet(str(temporary_path), compression="snappy")
+        buffer = io.BytesIO()
+        df.write_parquet(buffer, compression="snappy")
+        payload = encrypt_at_rest(buffer.getvalue(), aad=str(case_id).encode("utf-8"))
+        with temporary_path.open("xb") as out_file:
+            out_file.write(payload)
+            out_file.flush()
+            os.fsync(out_file.fileno())
         os.replace(temporary_path, output_path)
     except Exception as exc:
         try:
@@ -81,3 +89,10 @@ def get_parquet_paths(case_id: str, dataset_type: str) -> list[str]:
     if not parquet_dir.exists():
         return []
     return sorted(str(p) for p in parquet_dir.glob("*.parquet"))
+
+
+def read_parquet_file(parquet_path: str | Path, case_id: uuid.UUID | str) -> pl.DataFrame:
+    """Read and transparently decrypt a case-scoped Parquet file into a DataFrame."""
+    blob = Path(parquet_path).read_bytes()
+    plaintext = decrypt_at_rest(blob, aad=str(case_id).encode("utf-8"))
+    return pl.read_parquet(io.BytesIO(plaintext))

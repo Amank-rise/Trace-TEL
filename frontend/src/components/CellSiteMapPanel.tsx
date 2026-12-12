@@ -579,7 +579,7 @@ export function CellSiteMapPanel({
       {!trajectory || trajectory.cell_sites.length === 0 ? (
         <div className={cardClass}>
           <p className="text-sm text-slate-600 dark:text-slate-300">
-            No cell-site coordinates are linked to this case yet. Go to the <strong>Evidence</strong> tab, select <strong>Cell-site reference</strong> in the Dataset dropdown, and upload <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs dark:bg-slate-800">backend/data/cell_site_reference_seed.csv</code> (or your operator tower table).
+            No cell-site coordinates are linked to this case yet. Go to the <strong>Evidence Vault</strong> tab, choose the <strong>Cell-Site Ref</strong> dataset card, and upload <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs dark:bg-slate-800">backend/data/cell_site_reference_seed.csv</code> (or your operator tower table).
           </p>
         </div>
       ) : (

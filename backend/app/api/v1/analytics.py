@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,8 +26,15 @@ from app.analytics.service import (
     top_ipdr_destinations,
     tower_observations,
 )
+from app.config import settings
 from app.core.audit import log_event
-from app.core.rbac import get_current_user, require_case_access, require_min_role
+from app.core.privacy import mask_analytics_data, should_mask_pii
+from app.core.rbac import (
+    get_current_user,
+    get_user_case_role,
+    require_case_access,
+    require_min_role,
+)
 from app.db.models import Case, CellSiteReference, CorrelationFinding, EvidenceFile, User
 from app.db.session import get_db
 from app.schemas.analytics import (
@@ -52,6 +60,30 @@ router = APIRouter(
     prefix="/api/v1/cases/{case_id}/analytics",
     tags=["Case Analytics"],
 )
+
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+
+async def _finalize_analytics_response(
+    model_cls: type[TModel],
+    payload: TModel | dict[str, Any],
+    db: AsyncSession,
+    current_user: User,
+    case_id: uuid.UUID,
+) -> TModel:
+    model = (
+        payload
+        if isinstance(payload, BaseModel)
+        else model_cls.model_validate(payload)
+    )
+    if settings.MASK_PII_FOR_VIEWERS:
+        case_role = await get_user_case_role(db, current_user, case_id)
+        if should_mask_pii(current_user.role, case_role):
+            return model_cls.model_validate(
+                mask_analytics_data(model.model_dump(), mask=True)
+            )
+    return model
 
 
 async def _audit_analytics_read(
@@ -147,14 +179,20 @@ async def get_subscriber_timeline(
             "result_count": total,
         },
     )
-    return TimelineResponse(
-        subscriber_id=subscriber_id,
-        total_matching=total,
-        events=events,
-        limitations=[
-            "The timeline reflects imported records and may contain gaps or source errors.",
-            "A record associated with a cell does not establish exact device coordinates.",
-        ],
+    return await _finalize_analytics_response(
+        TimelineResponse,
+        TimelineResponse(
+            subscriber_id=subscriber_id,
+            total_matching=total,
+            events=events,
+            limitations=[
+                "The timeline reflects imported records and may contain gaps or source errors.",
+                "A record associated with a cell does not establish exact device coordinates.",
+            ],
+        ),
+        db,
+        current_user,
+        case_id,
     )
 
 
@@ -189,7 +227,9 @@ async def get_top_contacts(
             "end_filter_applied": end_utc is not None,
         },
     )
-    return TopContactsResponse.model_validate(result)
+    return await _finalize_analytics_response(
+        TopContactsResponse, result, db, current_user, case_id
+    )
 
 
 @router.get("/ipdr/destinations", response_model=TopIPDRDestinationsResponse)
@@ -223,7 +263,9 @@ async def get_top_ipdr_destinations(
             "end_filter_applied": end_utc is not None,
         },
     )
-    return TopIPDRDestinationsResponse.model_validate(result)
+    return await _finalize_analytics_response(
+        TopIPDRDestinationsResponse, result, db, current_user, case_id
+    )
 
 
 @router.get("/tower/observations", response_model=TowerObservationsResponse)
@@ -264,9 +306,12 @@ async def get_tower_observations(
             "end_filter_applied": end_utc is not None,
         },
     )
-    return TowerObservationsResponse(
-        total_matching=total,
-        observations=observations,
+    return await _finalize_analytics_response(
+        TowerObservationsResponse,
+        TowerObservationsResponse(total_matching=total, observations=observations),
+        db,
+        current_user,
+        case_id,
     )
 
 
@@ -303,11 +348,17 @@ async def list_correlation_findings(
         "ANALYTICS_FINDINGS_VIEW",
         {"result_count": len(items)},
     )
-    return CorrelationFindingsPage(
-        total=total,
-        page=page,
-        page_size=page_size,
-        items=[CorrelationFindingResponse.model_validate(item) for item in items],
+    return await _finalize_analytics_response(
+        CorrelationFindingsPage,
+        CorrelationFindingsPage(
+            total=total,
+            page=page,
+            page_size=page_size,
+            items=[CorrelationFindingResponse.model_validate(item) for item in items],
+        ),
+        db,
+        current_user,
+        case_id,
     )
 
 
@@ -476,9 +527,15 @@ async def get_case_insights(
         current_user,
         case_id,
         "ANALYTICS_INSIGHTS_VIEW",
-        {"subscriber_filter": subscriber_id is not None},
+        {
+            "subscriber_filter": subscriber_id is not None,
+            "start_filter_applied": start_utc is not None,
+            "end_filter_applied": end_utc is not None,
+        },
     )
-    return InsightsResponse(**result)
+    return await _finalize_analytics_response(
+        InsightsResponse, InsightsResponse(**result), db, current_user, case_id
+    )
 
 
 @router.get("/graph", response_model=LinkGraphResponse)
@@ -514,9 +571,16 @@ async def get_case_link_graph(
         current_user,
         case_id,
         "ANALYTICS_LINK_GRAPH_VIEW",
-        {"node_count": len(graph["nodes"]), "edge_count": len(graph["edges"])},
+        {
+            "node_count": len(graph["nodes"]),
+            "edge_count": len(graph["edges"]),
+            "start_filter_applied": start_utc is not None,
+            "end_filter_applied": end_utc is not None,
+        },
     )
-    return LinkGraphResponse(**graph)
+    return await _finalize_analytics_response(
+        LinkGraphResponse, LinkGraphResponse(**graph), db, current_user, case_id
+    )
 
 
 @router.get("/compare", response_model=CompareSubscribersResponse)
@@ -551,7 +615,13 @@ async def compare_case_subscribers(
         "ANALYTICS_COMPARE_VIEW",
         {"subscriber_count": len(unique_subs)},
     )
-    return CompareSubscribersResponse(**result)
+    return await _finalize_analytics_response(
+        CompareSubscribersResponse,
+        CompareSubscribersResponse(**result),
+        db,
+        current_user,
+        case_id,
+    )
 
 
 @router.get("/trajectory", response_model=TrajectoryResponse)
@@ -606,7 +676,9 @@ async def get_case_trajectory(
         "ANALYTICS_TRAJECTORY_VIEW",
         {"point_count": len(result["points"]), "site_count": len(result["cell_sites"])},
     )
-    return TrajectoryResponse(**result)
+    return await _finalize_analytics_response(
+        TrajectoryResponse, TrajectoryResponse(**result), db, current_user, case_id
+    )
 
 
 @router.get("/imei-tracker", response_model=ImeiTrackerResponse)
@@ -636,7 +708,9 @@ async def get_case_imei_tracker(
         "ANALYTICS_IMEI_TRACKER_VIEW",
         {"association_count": len(result["links"])},
     )
-    return ImeiTrackerResponse(**result)
+    return await _finalize_analytics_response(
+        ImeiTrackerResponse, ImeiTrackerResponse(**result), db, current_user, case_id
+    )
 
 
 @router.get(
@@ -692,4 +766,10 @@ async def get_common_tower_dump_identifiers(
             "identifier_count": len(result["identifiers"]),
         },
     )
-    return CommonDumpIdentifiersResponse(**result)
+    return await _finalize_analytics_response(
+        CommonDumpIdentifiersResponse,
+        CommonDumpIdentifiersResponse(**result),
+        db,
+        current_user,
+        case_id,
+    )

@@ -44,3 +44,12 @@ def test_initial_admin_password_has_no_default() -> None:
 
 def test_loopback_development_must_explicitly_disable_secure_cookie() -> None:
     assert _settings(AUTH_COOKIE_SECURE=False).AUTH_COOKIE_SECURE is False
+
+
+def test_settings_reject_placeholder_storage_encryption_key() -> None:
+    with pytest.raises(ValidationError, match="STORAGE_ENCRYPTION_KEY"):
+        _settings(STORAGE_ENCRYPTION_KEY="CHANGE_THIS_TO_A_RANDOM_SECRET_THAT_IS_LONG_ENOUGH")
+
+
+def test_api_docs_disabled_by_default() -> None:
+    assert _settings().EXPOSE_API_DOCS is False

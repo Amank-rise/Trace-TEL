@@ -24,6 +24,7 @@ os.environ.setdefault(
     "test_secret_that_is_long_enough_for_validation_at_least_32_chars",
 )
 os.environ.setdefault("APP_VERSION", "1.0.0-test")
+os.environ.setdefault("ENCRYPT_AT_REST", "false")
 
 # Import app AFTER env vars are set
 from app.main import app  # noqa: E402

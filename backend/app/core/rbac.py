@@ -20,6 +20,7 @@ from fastapi import Cookie, Depends, HTTPException, Path, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.db.models import CaseMember, User
 from app.db.session import get_db
 from app.core.security import decode_token
@@ -184,6 +185,25 @@ def require_min_role(min_role: str) -> Callable:
 # Case-level ACL dependency
 # ---------------------------------------------------------------------------
 
+async def get_user_case_role(
+    db: AsyncSession,
+    current_user: User,
+    case_id: uuid.UUID,
+) -> str | None:
+    """Return the user's effective case role ('SUPERVISOR', 'ADMIN', or member case_role)."""
+    if current_user.role == "SUPERVISOR":
+        return "SUPERVISOR"
+    if current_user.role == "ADMIN" and not settings.STRICT_ADMIN_CASE_ISOLATION:
+        return "ADMIN"
+    result = await db.execute(
+        select(CaseMember.case_role).where(
+            CaseMember.case_id == case_id,
+            CaseMember.user_id == current_user.user_id,
+        )
+    )
+    return result.scalar_one_or_none()
+
+
 async def require_case_access(
     case_id: uuid.UUID = Path(...),
     min_role: str = "VIEWER",
@@ -193,14 +213,15 @@ async def require_case_access(
     """
     Verify the current user may access the given case with at least *min_role*.
 
-    ADMIN and SUPERVISOR bypass the case-level ACL — they can see all cases.
-    All other roles must have an entry in ``case_members`` for the case.
+    SUPERVISOR (and ADMIN unless ``STRICT_ADMIN_CASE_ISOLATION`` is enabled)
+    bypass the case-level ACL. All other roles require a ``case_members`` row.
 
     Raises ``403 Forbidden`` if the user is not a member (or the membership
     role is insufficient).
     """
-    # ADMIN and SUPERVISOR have global visibility
-    if current_user.role in ("ADMIN", "SUPERVISOR"):
+    if current_user.role == "SUPERVISOR":
+        return current_user
+    if current_user.role == "ADMIN" and not settings.STRICT_ADMIN_CASE_ISOLATION:
         return current_user
 
     result = await db.execute(

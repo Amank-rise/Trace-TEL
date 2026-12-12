@@ -29,8 +29,16 @@ class Settings(BaseSettings):
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     ACCOUNT_LOCKOUT_ATTEMPTS: int = 5
+    LOGIN_RATE_LIMIT_PER_MINUTE: int = 20
     AUTH_COOKIE_SECURE: bool = True
     INITIAL_ADMIN_PASSWORD: str | None = None
+    ENCRYPT_AT_REST: bool = False
+    STORAGE_ENCRYPTION_KEY: str | None = None
+    EXPOSE_API_DOCS: bool = False
+    TRUSTED_PROXY_IPS: List[str] = ["127.0.0.1", "::1"]
+    MASK_PII_FOR_VIEWERS: bool = True
+    STRICT_ADMIN_CASE_ISOLATION: bool = False
+    REQUIRE_SUPERVISOR_EXPORT: bool = False
 
     @field_validator("DATABASE_URL")
     @classmethod
@@ -53,6 +61,18 @@ class Settings(BaseSettings):
                 "JWT_SECRET must be a non-placeholder secret of at least 32 characters"
             )
         return v
+
+    @field_validator("STORAGE_ENCRYPTION_KEY")
+    @classmethod
+    def storage_key_min_length(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        stripped = v.strip()
+        if len(stripped) < 32 or stripped.lower().startswith("change_this"):
+            raise ValueError(
+                "STORAGE_ENCRYPTION_KEY must be a non-placeholder secret of at least 32 characters"
+            )
+        return stripped
 
     # ------------------------------------------------------------------ #
     # Storage paths

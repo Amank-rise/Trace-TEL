@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import cytoscape from 'cytoscape';
-import { Loader2, Maximize2, Network, ZoomIn, ZoomOut } from 'lucide-react';
+import { Loader2, Maximize2, Network, X, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   apiClient,
   errorMessage,
@@ -14,7 +14,13 @@ import {
   dangerAlertClass,
   inputClass,
   primaryButton,
+  secondaryButton,
 } from '../lib/ui';
+import {
+  buildTimeRangeParams,
+  formatLocalRangeLabel,
+  TimeRangeInputs,
+} from './TimeRangeInputs';
 
 type LayoutMode = 'concentric' | 'cose' | 'breadthfirst';
 
@@ -76,17 +82,67 @@ function describeEdge(edge: LinkGraphEdge): string {
   return `${src} opened ${edge.weight} IP session${edge.weight === 1 ? '' : 's'} to ${dst}`;
 }
 
+function buildLayoutOptions(
+  layoutMode: LayoutMode,
+  focalId: string | null,
+): cytoscape.LayoutOptions {
+  if (layoutMode === 'concentric') {
+    return {
+      name: 'concentric',
+      animate: true,
+      animationDuration: 450,
+      animationEasing: 'ease-out',
+      padding: 40,
+      minNodeSpacing: 45,
+      concentric: (node) => {
+        if (focalId && node.id() === focalId) return 100;
+        if (node.data('alert') === 'yes') return 70;
+        return Number(node.data('degree') || 1);
+      },
+      levelWidth: () => 2,
+    };
+  }
+  if (layoutMode === 'breadthfirst') {
+    return {
+      name: 'breadthfirst',
+      directed: true,
+      animate: true,
+      animationDuration: 450,
+      animationEasing: 'ease-out',
+      padding: 40,
+      spacingFactor: 1.35,
+    };
+  }
+  return {
+    name: 'cose',
+    animate: false,
+    padding: 45,
+    nodeRepulsion: () => 18000,
+    idealEdgeLength: () => 120,
+    edgeElasticity: () => 80,
+  };
+}
+
 export function NetworkGraphPanel({
   caseId,
   initialSubscriber = '',
+  initialStartTime = '',
+  initialEndTime = '',
+  onTimeRangeChange,
 }: {
   caseId: string;
   initialSubscriber?: string;
+  initialStartTime?: string;
+  initialEndTime?: string;
+  onTimeRangeChange?: (startTime: string, endTime: string) => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cyRef = useRef<cytoscape.Core | null>(null);
+  const layoutRef = useRef<cytoscape.Layouts | null>(null);
 
   const [subscriber, setSubscriber] = useState(initialSubscriber || '+919876543210');
+  const [startTime, setStartTime] = useState(initialStartTime);
+  const [endTime, setEndTime] = useState(initialEndTime);
   const [maxNodes, setMaxNodes] = useState(25);
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('concentric');
   const [showCalls, setShowCalls] = useState(true);
@@ -100,18 +156,32 @@ export function NetworkGraphPanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  async function load(subOverride?: string) {
+  function updateTimeRange(nextStart: string, nextEnd: string) {
+    setStartTime(nextStart);
+    setEndTime(nextEnd);
+    onTimeRangeChange?.(nextStart, nextEnd);
+  }
+
+  async function load(opts?: {
+    subscriber?: string;
+    startTime?: string;
+    endTime?: string;
+  }) {
     setLoading(true);
     setError('');
     setSelectedNode(null);
     setSelectedEdge(null);
-    const targetSub = (subOverride ?? subscriber).trim();
+    const targetSub = (opts?.subscriber ?? subscriber).trim();
+    const targetStart = opts?.startTime ?? startTime;
+    const targetEnd = opts?.endTime ?? endTime;
     try {
+      const timeParams = buildTimeRangeParams(targetStart, targetEnd);
       const { data } = await apiClient.get<LinkGraphResult>(
         `/cases/${caseId}/analytics/graph`,
         {
           params: {
             ...(targetSub ? { subscriber_id: targetSub } : {}),
+            ...timeParams,
             max_nodes: maxNodes,
           },
         },
@@ -125,7 +195,11 @@ export function NetworkGraphPanel({
   }
 
   useEffect(() => {
-    void load(initialSubscriber || '+919876543210');
+    void load({
+      subscriber: initialSubscriber || '+919876543210',
+      startTime: initialStartTime,
+      endTime: initialEndTime,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [caseId]);
 
@@ -154,42 +228,6 @@ export function NetworkGraphPanel({
     const nodeMap = new Map(filteredGraph.nodes.map((n) => [n.id, n]));
     const edgeMap = new Map(filteredGraph.edges.map((e) => [e.id, e]));
     const focalId = graph.subscriber_id ? `SUB:${graph.subscriber_id}` : null;
-
-    const layoutConfig: cytoscape.LayoutOptions =
-      layoutMode === 'concentric'
-        ? {
-            name: 'concentric',
-            animate: true,
-            animationDuration: 450,
-            animationEasing: 'ease-out',
-            padding: 40,
-            minNodeSpacing: 45,
-            concentric: (node) => {
-              if (focalId && node.id() === focalId) return 100;
-              if (node.data('alert') === 'yes') return 70;
-              return Number(node.data('degree') || 1);
-            },
-            levelWidth: () => 2,
-          }
-        : layoutMode === 'breadthfirst'
-          ? {
-              name: 'breadthfirst',
-              directed: true,
-              animate: true,
-              animationDuration: 450,
-              animationEasing: 'ease-out',
-              padding: 40,
-              spacingFactor: 1.35,
-            }
-          : {
-              name: 'cose',
-              animate: true,
-              animationDuration: 500,
-              padding: 45,
-              nodeRepulsion: () => 18000,
-              idealEdgeLength: () => 120,
-              edgeElasticity: () => 80,
-            };
 
     const cy = cytoscape({
       container: el,
@@ -308,14 +346,15 @@ export function NetworkGraphPanel({
           },
         },
       ],
-      layout: layoutConfig,
     });
 
+    let destroyed = false;
     function clearHighlight() {
       cy.elements().removeClass('dimmed');
     }
 
     cy.on('tap', 'node', (evt) => {
+      if (destroyed) return;
       const target = evt.target;
       const id = target.id() as string;
       const neighborhood = target.closedNeighborhood();
@@ -326,6 +365,7 @@ export function NetworkGraphPanel({
     });
 
     cy.on('tap', 'edge', (evt) => {
+      if (destroyed) return;
       const target = evt.target;
       const id = target.id() as string;
       cy.elements().addClass('dimmed');
@@ -336,7 +376,7 @@ export function NetworkGraphPanel({
     });
 
     cy.on('tap', (evt) => {
-      if (evt.target === cy) {
+      if (!destroyed && evt.target === cy) {
         clearHighlight();
         setSelectedNode(null);
         setSelectedEdge(null);
@@ -345,9 +385,32 @@ export function NetworkGraphPanel({
 
     cyRef.current = cy;
     return () => {
+      destroyed = true;
+      try {
+        layoutRef.current?.stop();
+        layoutRef.current = null;
+        cy.stop(false, true);
+      } catch {
+        // Ignore teardown race while animations settle
+      }
       cy.destroy();
       cyRef.current = null;
     };
+  }, [graph, filteredGraph]);
+
+  useEffect(() => {
+    const cy = cyRef.current;
+    if (!cy || !graph || filteredGraph.nodes.length === 0) return;
+    const focalId = graph.subscriber_id ? `SUB:${graph.subscriber_id}` : null;
+    try {
+      layoutRef.current?.stop();
+      cy.stop(false, true);
+    } catch {
+      // Ignore layout stop race
+    }
+    const layout = cy.layout(buildLayoutOptions(layoutMode, focalId));
+    layoutRef.current = layout;
+    layout.run();
   }, [graph, filteredGraph, layoutMode]);
 
   const neighborEdges = useMemo(() => {
@@ -374,34 +437,67 @@ export function NetworkGraphPanel({
             e.preventDefault();
             void load();
           }}
-          className="grid gap-3 md:grid-cols-[1fr_160px_auto]"
+          className="space-y-3"
         >
-          <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-            Focus phone number (blank = whole case top links)
-            <input
-              className={`${inputClass} mt-1 font-mono`}
-              placeholder="+919876543210"
-              value={subscriber}
-              onChange={(e) => setSubscriber(e.target.value)}
+          <div className="grid gap-3 md:grid-cols-3 md:items-end">
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+              Focus phone number (blank = whole case top links)
+              <input
+                className={`${inputClass} mt-1 font-mono`}
+                placeholder="+919876543210"
+                value={subscriber}
+                onChange={(e) => setSubscriber(e.target.value)}
+              />
+            </label>
+            <TimeRangeInputs
+              startTime={startTime}
+              endTime={endTime}
+              onStartChange={(val) => updateTimeRange(val, endTime)}
+              onEndChange={(val) => updateTimeRange(startTime, val)}
             />
-          </label>
-          <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-            Max items
-            <select
-              className={`${inputClass} mt-1`}
-              value={maxNodes}
-              onChange={(e) => setMaxNodes(Number(e.target.value))}
-            >
-              <option value={15}>15 (Cleanest)</option>
-              <option value={25}>25 (Balanced)</option>
-              <option value={45}>45 (Detailed)</option>
-              <option value={80}>80 (Full)</option>
-            </select>
-          </label>
-          <button className={`${primaryButton} self-end`} disabled={loading}>
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Network className="h-4 w-4" />}
-            {loading ? 'Loading…' : 'Show connections'}
-          </button>
+          </div>
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <label className="w-44 text-xs font-medium text-slate-600 dark:text-slate-300">
+              Max items
+              <select
+                className={`${inputClass} mt-1`}
+                value={maxNodes}
+                onChange={(e) => setMaxNodes(Number(e.target.value))}
+              >
+                <option value={15}>15 (Cleanest)</option>
+                <option value={25}>25 (Balanced)</option>
+                <option value={45}>45 (Detailed)</option>
+                <option value={80}>80 (Full)</option>
+              </select>
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <button className={primaryButton} disabled={loading}>
+                {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Network className="h-4 w-4" />}
+                {loading ? 'Loading…' : 'Show connections'}
+              </button>
+              {(startTime || endTime) && (
+                <button
+                  type="button"
+                  className={secondaryButton}
+                  onClick={() => {
+                    updateTimeRange('', '');
+                    void load({ startTime: '', endTime: '' });
+                  }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Clear time
+                </button>
+              )}
+            </div>
+          </div>
+          {(startTime || endTime) && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+              <span className="rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
+                Time filter (local): {formatLocalRangeLabel(startTime, endTime)}
+              </span>
+              <span className="text-slate-500">Showing links within this UTC-converted timestamp range.</span>
+            </div>
+          )}
         </form>
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/70 pt-3 dark:border-slate-800">
@@ -419,7 +515,7 @@ export function NetworkGraphPanel({
                 className={compactSecondaryButton}
                 onClick={() => {
                   setSubscriber(value);
-                  void load(value);
+                  void load({ subscriber: value });
                 }}
               >
                 {title}
@@ -508,8 +604,8 @@ export function NetworkGraphPanel({
           </div>
 
           {graph && filteredGraph.nodes.length === 0 ? (
-            <div className="flex h-[480px] items-center justify-center rounded-xl border border-dashed border-slate-300 text-center text-sm text-slate-500 dark:border-slate-700">
-              No links match the selected layers or phone number. Try enabling more layers or clicking <strong>Whole case</strong>.
+            <div className="flex h-[480px] items-center justify-center rounded-xl border border-dashed border-slate-300 px-4 text-center text-sm text-slate-500 dark:border-slate-700">
+              No links match the selected layers, phone number, or date/time range. Try enabling more layers, clearing the time filter, or clicking <strong>Whole case</strong>.
             </div>
           ) : (
             <div
@@ -557,7 +653,7 @@ export function NetworkGraphPanel({
                   onClick={() => {
                     const clean = cleanEntityId(selectedNode.id);
                     setSubscriber(clean);
-                    void load(clean);
+                    void load({ subscriber: clean });
                   }}
                 >
                   Center graph on this number

@@ -8,13 +8,19 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.audit import log_event
-from app.core.rbac import get_current_user, require_case_access, require_min_role
+from app.core.crypto import decrypt_at_rest
+from app.core.rbac import (
+    get_current_user,
+    get_user_case_role,
+    require_case_access,
+    require_min_role,
+)
 from app.db.models import Case, CorrelationFinding, EvidenceFile, Report, User
 from app.db.session import get_db
 from app.reports.service import (
@@ -38,6 +44,7 @@ async def _audit_report_read(
     case_id: uuid.UUID,
     action: str,
     report_id: uuid.UUID | None = None,
+    client_ip: str | None = None,
 ) -> None:
     context: dict[str, Any] = {"case_id": str(case_id)}
     if report_id is not None:
@@ -49,6 +56,7 @@ async def _audit_report_read(
         actor_id=user.user_id,
         actor_username=user.username,
         actor_role=user.role,
+        client_ip=client_ip,
         target_resource=f"/api/v1/cases/{case_id}/reports",
         context=context,
     )
@@ -110,6 +118,7 @@ async def generate_case_report(
         generated_by=current_user.user_id,
         generated_at=generated_at,
         app_version=settings.APP_VERSION,
+        generated_by_username=current_user.username,
     )
     try:
         content = build_report_bytes(body.report_type, manifest)
@@ -215,10 +224,25 @@ async def list_case_reports(
 async def download_case_report(
     case_id: uuid.UUID,
     report_id: uuid.UUID,
+    request: Request,
     current_user: User = Depends(get_current_user),
     _case_access: User = Depends(require_case_access),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
+    case_role = await get_user_case_role(db, current_user, case_id)
+    if current_user.role == "AUDITOR" or case_role == "VIEWER":
+        raise HTTPException(
+            status_code=403,
+            detail="VIEWER and AUDITOR accounts cannot download unmasked report artifacts.",
+        )
+    if settings.REQUIRE_SUPERVISOR_EXPORT and not (
+        current_user.role == "SUPERVISOR" or case_role == "LEAD"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Supervisor or case Lead approval is required to export report artifacts.",
+        )
+
     result = await db.execute(
         select(Report).where(
             Report.report_id == report_id,
@@ -246,7 +270,7 @@ async def download_case_report(
         ) from exc
 
     try:
-        content = path.read_bytes()
+        stored_blob = path.read_bytes()
     except FileNotFoundError as exc:
         raise HTTPException(
             status_code=410,
@@ -257,6 +281,15 @@ async def download_case_report(
         raise HTTPException(
             status_code=500,
             detail="The report artifact could not be read.",
+        ) from exc
+
+    try:
+        content = decrypt_at_rest(stored_blob, aad=str(case_id).encode("utf-8"))
+    except ValueError as exc:
+        logger.error("Report artifact decryption failed; report_id=%s", report_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Report artifact integrity verification failed.",
         ) from exc
 
     actual_hash = hashlib.sha256(content).hexdigest()
@@ -273,6 +306,7 @@ async def download_case_report(
         case_id,
         "REPORT_DOWNLOADED",
         report_id,
+        client_ip=request.client.host if request.client else None,
     )
     media_type = (
         "application/pdf"
@@ -283,5 +317,10 @@ async def download_case_report(
     return Response(
         content=content,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "X-TraceTel-Downloaded-By": current_user.username,
+            "X-TraceTel-Watermark": f"Confidential - Downloaded by {current_user.username} ({current_user.role})",
+        },
     )

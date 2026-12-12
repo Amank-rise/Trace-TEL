@@ -87,8 +87,10 @@ import { AuditLogPage } from './components/AuditLogPage';
 import { CaseNotesPanel } from './components/CaseNotesPanel';
 import { CellSiteMapPanel } from './components/CellSiteMapPanel';
 import { CompareSubscribersPanel } from './components/CompareSubscribersPanel';
+import { MfaSetupModal } from './components/MfaSetupModal';
 import { NetworkGraphPanel } from './components/NetworkGraphPanel';
 import { ImeiTrackerPanel } from './components/ImeiTrackerPanel';
+import { buildTimeRangeParams, TimeRangeInputs } from './components/TimeRangeInputs';
 import { TowerCommonDumpsPanel } from './components/TowerCommonDumpsPanel';
 
 type CaseTab = 'evidence' | 'analytics' | 'findings' | 'notes' | 'reports';
@@ -161,6 +163,8 @@ function LoginPage({ onLogin }: { onLogin: (profile: UserProfile) => void }) {
   const navigate = useNavigate();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [totpCode, setTotpCode] = useState('');
+  const [mfaRequired, setMfaRequired] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -170,13 +174,25 @@ function LoginPage({ onLogin }: { onLogin: (profile: UserProfile) => void }) {
     setBusy(true);
     setError('');
     try {
-      await apiClient.post('/auth/login', { username, password });
+      await apiClient.post('/auth/login', {
+        username,
+        password,
+        ...(totpCode.trim() ? { totp_code: totpCode.trim() } : {}),
+      });
       const { data } = await apiClient.get<UserProfile>('/users/me');
       setPassword('');
+      setTotpCode('');
+      setMfaRequired(false);
       onLogin(data);
       navigate('/cases', { replace: true });
     } catch (requestError) {
-      setError(errorMessage(requestError));
+      const msg = errorMessage(requestError);
+      if (msg === 'MFA_REQUIRED') {
+        setMfaRequired(true);
+        setError('Enter the 6-digit 2FA authenticator code for this account.');
+      } else {
+        setError(msg);
+      }
     } finally {
       setBusy(false);
     }
@@ -318,6 +334,21 @@ function LoginPage({ onLogin }: { onLogin: (profile: UserProfile) => void }) {
                 </button>
               </div>
             </label>
+            {mfaRequired && (
+              <label className="block text-xs font-medium text-cyan-300">
+                2FA Authenticator Code (6 digits)
+                <input
+                  className="mt-1.5 w-full rounded-lg border border-cyan-500/50 bg-[#040914] px-3.5 py-2.5 font-mono text-sm tracking-widest text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-500/25"
+                  inputMode="numeric"
+                  maxLength={6}
+                  placeholder="123456"
+                  required
+                  autoFocus
+                  value={totpCode}
+                  onChange={(event) => setTotpCode(event.target.value)}
+                />
+              </label>
+            )}
             <button className={`${primaryButton} w-full py-2.5`} disabled={busy}>
               {busy && <Loader2 className="h-4 w-4 animate-spin" />}
               {busy ? 'Authenticating…' : 'Sign in'}
@@ -505,6 +536,7 @@ function TopCommandBar({
   const location = useLocation();
   const navigate = useNavigate();
   const [quickQuery, setQuickQuery] = useState('');
+  const [showMfaModal, setShowMfaModal] = useState(false);
   const caseMatch = location.pathname.match(/^\/cases\/([^/]+)$/);
   const activeCaseId = caseMatch ? caseMatch[1] : null;
 
@@ -553,6 +585,15 @@ function TopCommandBar({
           <button
             type="button"
             className={compactSecondaryButton}
+            onClick={() => setShowMfaModal(true)}
+            title="Configure 2-Step Verification (TOTP 2FA)"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-cyan-500" />
+            <span className="hidden sm:inline">2FA</span>
+          </button>
+          <button
+            type="button"
+            className={compactSecondaryButton}
             aria-label={`Switch to ${darkMode ? 'light' : 'dark'} theme`}
             onClick={onToggleTheme}
           >
@@ -571,6 +612,7 @@ function TopCommandBar({
           </button>
         </div>
       </div>
+      {showMfaModal && <MfaSetupModal onClose={() => setShowMfaModal(false)} />}
     </header>
   );
 }
@@ -1348,23 +1390,13 @@ function AnalyticsPanel({
     setTower(null);
   }
 
-  function dateParams() {
-    const params: Record<string, string> = {};
-    if (startTime) params.start_utc = new Date(startTime).toISOString();
-    if (endTime) params.end_utc = new Date(endTime).toISOString();
-    return params;
-  }
-
   async function runAnalysis(event: FormEvent) {
     event.preventDefault();
     setLoading(true);
     setError('');
     clearResults();
     try {
-      if (startTime && endTime && new Date(startTime) > new Date(endTime)) {
-        throw new Error('The start time must be earlier than or equal to the end time.');
-      }
-      const params = dateParams();
+      const params = buildTimeRangeParams(startTime, endTime);
       if (view === 'timeline' || view === 'cdr' || view === 'ipdr') {
         if (!subscriber.trim()) {
           throw new Error('Enter a subscriber identifier for this analysis.');
@@ -1478,13 +1510,28 @@ function AnalyticsPanel({
         <AnalyticsCharts
           caseId={caseId}
           initialSubscriber={subscriber}
+          initialStartTime={startTime}
+          initialEndTime={endTime}
+          onTimeRangeChange={(nextStart, nextEnd) => {
+            setStartTime(nextStart);
+            setEndTime(nextEnd);
+          }}
           onInspectSubscriber={(sub) => {
             setSubscriber(sub);
             onChangeView('timeline');
           }}
         />
       ) : view === 'graph' ? (
-        <NetworkGraphPanel caseId={caseId} initialSubscriber={subscriber} />
+        <NetworkGraphPanel
+          caseId={caseId}
+          initialSubscriber={subscriber}
+          initialStartTime={startTime}
+          initialEndTime={endTime}
+          onTimeRangeChange={(nextStart, nextEnd) => {
+            setStartTime(nextStart);
+            setEndTime(nextEnd);
+          }}
+        />
       ) : view === 'map' ? (
         <CellSiteMapPanel caseId={caseId} initialSubscriber={subscriber} />
       ) : view === 'compare' ? (
@@ -1525,12 +1572,18 @@ function AnalyticsPanel({
                 <input className={`${inputClass} mt-1 font-mono`} maxLength={100} placeholder="Cell_104" value={cellId} onChange={(event) => { setCellId(event.target.value); clearResults(); }} />
               </label>
             )}
-            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">From (local time)
-              <input className={`${inputClass} mt-1`} type="datetime-local" value={startTime} onChange={(event) => { setStartTime(event.target.value); clearResults(); }} />
-            </label>
-            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">To (local time)
-              <input className={`${inputClass} mt-1`} type="datetime-local" value={endTime} onChange={(event) => { setEndTime(event.target.value); clearResults(); }} />
-            </label>
+            <TimeRangeInputs
+              startTime={startTime}
+              endTime={endTime}
+              onStartChange={(val) => {
+                setStartTime(val);
+                clearResults();
+              }}
+              onEndChange={(val) => {
+                setEndTime(val);
+                clearResults();
+              }}
+            />
             <button className={`${primaryButton} self-end`} disabled={loading}>
               {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
               {loading ? 'Searching…' : 'Run analysis'}

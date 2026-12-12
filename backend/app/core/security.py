@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+import time
+import uuid
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -56,6 +60,83 @@ def needs_rehash(stored_hash: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Token revocation & sliding-window IP rate limiter (thread-safe in-memory)
+# ---------------------------------------------------------------------------
+
+_STATE_LOCK = threading.Lock()
+_REVOKED_TOKENS: dict[str, float] = {}
+_RATE_LIMIT_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+
+
+def revoke_token(jti: str | None, exp_ts: float | int | None = None) -> None:
+    """Record a JWT ``jti`` as revoked until its expiration timestamp."""
+    if not jti:
+        return
+    now = time.time()
+    expiry = float(exp_ts) if exp_ts is not None else now + (
+        settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600
+    )
+    with _STATE_LOCK:
+        # Prune expired entries opportunistically to keep memory bounded
+        expired = [k for k, v in _REVOKED_TOKENS.items() if v <= now]
+        for k in expired:
+            del _REVOKED_TOKENS[k]
+        _REVOKED_TOKENS[jti] = expiry
+
+
+def is_token_revoked(jti: str | None) -> bool:
+    """Return True if *jti* has been explicitly revoked and has not yet expired."""
+    if not jti:
+        return False
+    now = time.time()
+    with _STATE_LOCK:
+        exp = _REVOKED_TOKENS.get(jti)
+        if exp is None:
+            return False
+        if exp <= now:
+            del _REVOKED_TOKENS[jti]
+            return False
+        return True
+
+
+def clear_revoked_tokens() -> None:
+    """Clear all in-memory token revocations (used by automated tests)."""
+    with _STATE_LOCK:
+        _REVOKED_TOKENS.clear()
+
+
+def check_rate_limit(key: str, max_attempts: int, window_seconds: int = 60) -> bool:
+    """Record one attempt for *key* and return True if allowed within *max_attempts*."""
+    if max_attempts <= 0:
+        return True
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _STATE_LOCK:
+        bucket = _RATE_LIMIT_BUCKETS[key]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= max_attempts:
+            return False
+        bucket.append(now)
+        return True
+
+
+def clear_rate_limits() -> None:
+    """Clear all in-memory rate-limit buckets (used by automated tests)."""
+    with _STATE_LOCK:
+        _RATE_LIMIT_BUCKETS.clear()
+
+
+def _extract_token_jti_exp(token: str) -> tuple[str | None, float | int | None]:
+    """Best-effort extraction of (jti, exp) from a valid token for revocation."""
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[ALGORITHM])
+    except JWTError:
+        return None, None
+    return payload.get("jti"), payload.get("exp")
+
+
+# ---------------------------------------------------------------------------
 # JWT utilities
 # ---------------------------------------------------------------------------
 
@@ -63,13 +144,14 @@ def create_access_token(data: dict[str, Any]) -> str:
     """
     Create a signed JWT access token.
 
-    *data* is merged with standard claims (``exp``, ``iat``, ``type``).
+    *data* is merged with standard claims (``exp``, ``iat``, ``jti``, ``type``).
     Expires in ``settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES`` minutes.
     """
     now = datetime.now(tz=timezone.utc)
     expire = now + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
     payload = {
         **data,
+        "jti": uuid.uuid4().hex,
         "iat": now,
         "exp": expire,
         "type": "access",
@@ -89,6 +171,7 @@ def create_refresh_token(data: dict[str, Any]) -> str:
     )
     payload = {
         **data,
+        "jti": uuid.uuid4().hex,
         "iat": now,
         "exp": expire,
         "type": "refresh",
@@ -100,18 +183,24 @@ def decode_token(token: str) -> dict[str, Any]:
     """
     Decode and verify a JWT token.
 
-    Raises ``HTTPException(401)`` if the token is invalid, expired, or
-    has an unexpected signature.
+    Raises ``HTTPException(401)`` if the token is invalid, expired, revoked,
+    or has an unexpected signature.
     """
     try:
         payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[ALGORITHM])
-        return payload
     except JWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired authentication token.",
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+    if is_token_revoked(payload.get("jti")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token has been revoked.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return payload
 
 
 # ---------------------------------------------------------------------------

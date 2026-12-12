@@ -9,7 +9,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
@@ -92,12 +92,30 @@ app = FastAPI(
         "for law-enforcement investigators. 100% local — no external network calls."
     ),
     version=settings.APP_VERSION,
-    docs_url="/api/docs",
-    redoc_url="/api/redoc",
-    openapi_url="/api/openapi.json",
+    docs_url="/api/docs" if settings.EXPOSE_API_DOCS else None,
+    redoc_url="/api/redoc" if settings.EXPOSE_API_DOCS else None,
+    openapi_url="/api/openapi.json" if settings.EXPOSE_API_DOCS else None,
     license_info={"name": "Proprietary — Law Enforcement Use Only"},
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Permissions-Policy", "geolocation=(), microphone=(), camera=()"
+    )
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault(
+            "Cache-Control", "no-store, no-cache, must-revalidate"
+        )
+        response.headers.setdefault("Pragma", "no-cache")
+    return response
 
 # ---------------------------------------------------------------------------
 # CORS — localhost only. Never use allow_origins=["*"] in this application.
