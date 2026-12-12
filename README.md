@@ -24,13 +24,13 @@ Cell-site reference imports require a cell identifier (or complete OpenCelliD ne
 |---|---|
 | Multi-format ingestion | CSV/XLSX, common delimiters and preambles; conservative operator-header aliases; reusable exact-layout templates with timezone defaults |
 | Canonical normalisation | E.164 MSISDNs, offset-aware UTC timestamps, duration units, IPDR addresses/ports/byte counts, and cell IDs with row-level quality flags |
-| Case analytics | Case-scoped quality summary, subscriber timeline, top CDR contacts, IPDR destinations, and tower observations with time filters, source references, and CSV export |
-| Cross-dataset correlation | 5 deterministic, bounded rules (SIM swap, co-location, CDR↔tower sync, CDR↔IPDR burst, common contact bridge), with source references and analyst review |
-| Tamper-evident audit log | SHA-256 hash-chained append-only log; `/audit/verify` chain check endpoint |
-| Investigator workflows | Cookie-authenticated case management, evidence upload, parser-template selection, mapping confirmation, quality review, analytics, finding review, and reports |
+| Case analytics | Case-scoped quality summary, subscriber timeline, top CDR contacts, IPDR destinations, tower observations, hourly/night charts, silent-gap & short-burst detectors, multi-entity link graph, offline cell-site map with time-slider, and cross-subscriber comparison |
+| Cross-dataset correlation | 5 deterministic, bounded rules (SIM swap, co-location, CDR↔tower sync, CDR↔IPDR burst, common contact bridge), with source references, rule/status triage filters, and analyst review |
+| Tamper-evident audit log | SHA-256 hash-chained append-only log; `/audit/verify` chain check endpoint and `/audit` Audit Chain UI viewer |
+| Investigator workflows | Cookie-authenticated case management, one-click Operation Midnight demo loader, drag-and-drop evidence & cell-site upload, parser-template selection, mapping confirmation, quality review, Intel Studio, Case Logbook (notes & entity bookmarks), and reports |
 | Report outputs | Persisted PDF/XLSX artifacts with evidence hashes, source-linked findings, analyst review metadata, limitations, and integrity-checked authorized downloads |
 
-Analytics are deterministic decision-support outputs, not proof or an autonomous conclusion. Date/time filters are entered in local time and applied as UTC; exported CSV cells are escaped against formula injection. Oversized correlation/report requests are rejected rather than silently truncated. Mapping libraries are included for future offline visualization; interactive maps are not yet part of the implemented investigator workflow.
+Analytics are deterministic decision-support outputs, not proof or an autonomous conclusion. Date/time filters are entered in local time and applied as UTC; exported CSV cells are escaped against formula injection. Oversized correlation/report requests are rejected rather than silently truncated. Offline MapLibre GL tower/sector visualizations render entirely from local GeoJSON and case-linked cell-site references without external tile calls, and explicitly label tower observations as coverage estimates rather than precise GPS coordinates.
 
 ### Report artifact handling
 
@@ -138,9 +138,9 @@ start_local.bat
 | **Frontend** | React 18, TypeScript 5, React Router 7, Vite 6, Tailwind CSS 3 |
 | **UI components** | Radix UI primitives, Lucide icons |
 | **Data tables** | TanStack Table v8 + Virtual v3 |
-| **Graph** | Cytoscape.js 3.29 (cose-bilkent layout) |
-| **Map** | MapLibre GL 5 (interactive offline map workflow not yet implemented) |
-| **Charts** | Apache ECharts 6 (interactive chart workflow not yet implemented) |
+| **Graph** | Cytoscape.js 3.29 (interactive multi-entity link graph with Ring/Cluster/Hierarchy layouts and source-row drill-down) |
+| **Map** | MapLibre GL 5 (air-gapped offline cell-site tower/sector map with trajectory time-slider; zero external tile calls) |
+| **Charts** | Apache ECharts 6 (hourly/night IST activity, call duration distribution, IPDR protocol breakdown) |
 | **State** | TanStack Query v5 (staleTime: Infinity), Zustand |
 | **Backend** | Python 3.12, FastAPI 0.111, uvicorn |
 | **Data models** | Pydantic v2, SQLAlchemy 2.0 |
@@ -156,9 +156,9 @@ start_local.bat
 
 ---
 
-## Offline Map Tile Setup (for future map views)
+## Offline Map Tile Setup (optional vector basemap tiles)
 
-The TileServer service can serve locally supplied India-region tiles. Interactive map views are not yet included in the investigator UI. If preparing tiles for future work:
+The **Tower Map** view already renders cell-site locations, azimuth/beamwidth coverage sectors, and subscriber trajectories completely offline using MapLibre GL over a local graticule and GeoJSON layers. Optionally, the TileServer service can also serve locally supplied India-region `.mbtiles` tiles:
 
 ```bash
 # Place a licensed local India-region .mbtiles file at:
@@ -169,8 +169,7 @@ docker compose --env-file ../.env --profile maps up -d tileserver
 ```
 
 The map service is excluded from the default startup and uses only the supplied
-tileset; it does not download demo tiles. Interactive map views are not yet
-included in the investigator UI.
+tileset; it does not download demo tiles.
 
 ---
 
@@ -223,11 +222,11 @@ npx playwright test ../tests/playwright/
 | 2 — Auth & Audit | Partial | Explicit bootstrap credentials, cookie authentication, RBAC, and hash-chain logging exist; local PostgreSQL migration and admin bootstrap are verified; concurrency testing remains |
 | 3 — Synthetic Generator | Partial | Generator, planted synthetic scenario, and cell-site seed exist |
 | 4 — Ingestion Engine | Partial | CSV/XLSX detection, conservative mapping, reusable templates, atomic evidence/derived writes, and cell-site provenance exist; live PostgreSQL rollback and deployment verification remain |
-| 5 — Domain Analytics | In progress | Case-scoped summary, timeline, contact/IPDR/tower views, and bounded correlations exist; authenticated PostgreSQL endpoint testing remains |
-| 6 — Correlation Engine | In progress | Five deterministic source-linked rules and analyst review APIs exist; live database concurrency testing remains |
-| 7 — Responsive UI | In progress | Cookie login/session refresh, case workflows, evidence/mapping/quality, analytics, finding review, and report downloads are implemented; browser/accessibility acceptance testing remains |
+| 5 — Domain Analytics | In progress | Case-scoped summary, timeline, contact/IPDR/tower views, hourly/night charts, silent-gap & short-burst detectors, link graph, offline tower trajectory, subscriber comparison, and bounded correlations exist; large-scale load testing remains |
+| 6 — Correlation Engine | In progress | Five deterministic source-linked rules, triage filters, and analyst review APIs exist; live database concurrency testing remains |
+| 7 — Responsive UI | In progress | Split-screen radar login, tactical sidebar shell, drag-and-drop evidence & cell-site intake, Intel Studio (ECharts, Cytoscape, offline MapLibre GL, Compare), Correlation Triage, Case Logbook, Audit Chain UI, one-click demo loader, and report downloads are implemented; browser E2E acceptance testing remains |
 | 8 — Report Generator | In progress | Persisted PDF/XLSX artifacts, manifests, atomic storage, and hash-verified authorized downloads exist; live PostgreSQL and Docker PDF validation remain |
-| 9 — Test Suite | In progress | 117 backend tests pass; frontend build and dependency audit pass; Docker Compose, PostgreSQL migration, and HTTP health checks pass locally; browser E2E, adversarial, and performance validation remain |
+| 9 — Test Suite | In progress | 120 backend tests pass; frontend TypeScript/Vite build passes; local PostgreSQL 16 migration, WeasyPrint PDF, and HTTP endpoints verified; Playwright browser E2E, adversarial, and performance validation remain |
 | 10 — Documentation | In progress | Data caveats, report handling, and current implementation limits are documented; complete user and handover guides remain |
 
 ---
