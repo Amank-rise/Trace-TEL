@@ -112,6 +112,228 @@ def _source_ref(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def build_imei_tracker(
+    datasets: dict[str, pl.DataFrame],
+    evidence_files: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Summarize source-linked phone/IMEI associations in a single case."""
+    file_by_id = {
+        str(item["file_id"]): item
+        for item in evidence_files
+        if item.get("file_id") is not None
+    }
+    associations: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for dataset_type, subscriber_field, timestamp_field in (
+        ("CDR", "a_party_norm", "start_time_utc"),
+        ("TOWER", "subscriber_id_norm", "event_time_utc"),
+    ):
+        for row in datasets[dataset_type].iter_rows(named=True):
+            if "DUPLICATE_ROW" in _row_flags(row):
+                continue
+            subscriber = _optional_str(row.get(subscriber_field))
+            imei = _optional_str(row.get("imei_norm"))
+            if not subscriber or not imei:
+                continue
+
+            association = associations.setdefault(
+                (subscriber, imei),
+                {
+                    "subscriber_id": subscriber,
+                    "imei": imei,
+                    "first_seen": None,
+                    "last_seen": None,
+                    "cdr_count": 0,
+                    "tower_hit_count": 0,
+                    "source_ref_count": 0,
+                    "source_refs": [],
+                },
+            )
+            timestamp = _parse_utc(row.get(timestamp_field))
+            if timestamp is not None:
+                if association["first_seen"] is None or timestamp < association["first_seen"]:
+                    association["first_seen"] = timestamp
+                if association["last_seen"] is None or timestamp > association["last_seen"]:
+                    association["last_seen"] = timestamp
+            if dataset_type == "CDR":
+                association["cdr_count"] += 1
+            else:
+                association["tower_hit_count"] += 1
+
+            source = _source_ref(row)
+            file_id = str(source.get("file_id") or "")
+            file_info = file_by_id.get(file_id, {})
+            association["source_ref_count"] += 1
+            if len(association["source_refs"]) < 250:
+                association["source_refs"].append({
+                    **source,
+                    "original_filename": file_info.get("original_filename"),
+                    "dataset_type": dataset_type,
+                    "timestamp_utc": timestamp.isoformat() if timestamp else None,
+                })
+
+    subscribers_by_imei: dict[str, set[str]] = defaultdict(set)
+    imeis_by_subscriber: dict[str, set[str]] = defaultdict(set)
+    for subscriber, imei in associations:
+        subscribers_by_imei[imei].add(subscriber)
+        imeis_by_subscriber[subscriber].add(imei)
+
+    links = []
+    for (subscriber, imei), association in associations.items():
+        finding_types = []
+        if len(subscribers_by_imei[imei]) > 1:
+            finding_types.append("IMEI_SHARED_ACROSS_NUMBERS")
+        if len(imeis_by_subscriber[subscriber]) > 1:
+            finding_types.append("NUMBER_USES_MULTIPLE_IMEIS")
+        if not finding_types:
+            continue
+
+        first_seen = association.pop("first_seen")
+        last_seen = association.pop("last_seen")
+        sources = association.pop("source_refs")
+        sources.sort(
+            key=lambda item: (
+                item["timestamp_utc"] is None,
+                item["timestamp_utc"] or "",
+                item["file_id"] or "",
+                item["source_row_num"] or 0,
+            )
+        )
+        links.append({
+            **association,
+            "finding_types": finding_types,
+            "linked_subscribers": sorted(subscribers_by_imei[imei]),
+            "linked_imeis": sorted(imeis_by_subscriber[subscriber]),
+            "first_seen_utc": first_seen.isoformat() if first_seen else None,
+            "last_seen_utc": last_seen.isoformat() if last_seen else None,
+            "source_refs": sources[:250],
+        })
+
+    links.sort(
+        key=lambda item: (
+            item["first_seen_utc"] is None,
+            item["first_seen_utc"] or "",
+            item["imei"],
+            item["subscriber_id"],
+        )
+    )
+    return {
+        "links": links,
+        "limitations": [
+            "A shared IMEI or changing number/device association is an investigative lead, not proof of device or subscriber identity.",
+            "CDR device associations use the calling-party number; tower observations use the recorded subscriber identifier.",
+            "Source references are limited to the first 250 rows per association.",
+        ],
+    }
+
+
+def build_common_dump_identifiers(
+    tower: pl.DataFrame,
+    selected_file_ids: list[str],
+    evidence_files: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Find subscriber IDs and IMEIs present in every selected tower dump."""
+    selected = list(dict.fromkeys(selected_file_ids))
+    file_by_id = {
+        str(item["file_id"]): item
+        for item in evidence_files
+        if item.get("file_id") is not None
+    }
+    by_identifier: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    for row in tower.iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        file_id = str(row.get("file_id") or "")
+        if file_id not in selected:
+            continue
+        timestamp = _parse_utc(row.get("event_time_utc"))
+        for identifier_type, value in (
+            ("MSISDN", _optional_str(row.get("subscriber_id_norm"))),
+            ("IMEI", _optional_str(row.get("imei_norm"))),
+        ):
+            if not value:
+                continue
+            entry = by_identifier.setdefault(
+                (identifier_type, value, file_id),
+                {
+                    "first_seen": None,
+                    "last_seen": None,
+                    "source_ref_count": 0,
+                    "source_refs": [],
+                },
+            )
+            if timestamp is not None:
+                if entry["first_seen"] is None or timestamp < entry["first_seen"]:
+                    entry["first_seen"] = timestamp
+                if entry["last_seen"] is None or timestamp > entry["last_seen"]:
+                    entry["last_seen"] = timestamp
+            entry["source_ref_count"] += 1
+            if len(entry["source_refs"]) < 100:
+                entry["source_refs"].append({
+                    "file_id": file_id,
+                    "source_row_num": row.get("source_row_num"),
+                    "timestamp_utc": timestamp.isoformat() if timestamp else None,
+                })
+
+    files_for_identifier: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
+    for (identifier_type, value, file_id), values in by_identifier.items():
+        refs = values["source_refs"]
+        refs.sort(
+            key=lambda item: (
+                item["timestamp_utc"] is None,
+                item["timestamp_utc"] or "",
+                item["source_row_num"] or 0,
+            )
+        )
+        files_for_identifier[(identifier_type, value)][file_id] = {
+            "file_id": file_id,
+            "original_filename": file_by_id.get(file_id, {}).get("original_filename"),
+            "first_seen_utc": values["first_seen"].isoformat() if values["first_seen"] else None,
+            "last_seen_utc": values["last_seen"].isoformat() if values["last_seen"] else None,
+            "source_ref_count": values["source_ref_count"],
+            "source_refs": refs[:100],
+        }
+
+    identifiers = []
+    for (identifier_type, value), file_details in files_for_identifier.items():
+        if not all(file_id in file_details for file_id in selected):
+            continue
+        ordered_files = [file_details[file_id] for file_id in selected]
+        first_times = [
+            _parse_utc(detail["first_seen_utc"])
+            for detail in ordered_files
+            if detail["first_seen_utc"]
+        ]
+        identifiers.append({
+            "identifier_type": identifier_type,
+            "identifier": value,
+            "dump_count": len(ordered_files),
+            "files": ordered_files,
+            "first_observation_delta_seconds": (
+                int((max(first_times) - min(first_times)).total_seconds())
+                if len(first_times) == len(ordered_files) and len(first_times) > 1
+                else None
+            ),
+        })
+
+    identifiers.sort(key=lambda item: (item["identifier_type"], item["identifier"]))
+    return {
+        "selected_files": [
+            {
+                "file_id": file_id,
+                "original_filename": file_by_id.get(file_id, {}).get("original_filename"),
+            }
+            for file_id in selected
+        ],
+        "identifiers": identifiers,
+        "limitations": [
+            "Only non-duplicate normalized records are compared; timestamps and source rows reflect the uploaded dumps.",
+            "A shared identifier across dumps does not establish a person's identity or physical movement.",
+        ],
+    }
+
+
 def build_case_summary(
     evidence_files: list[EvidenceFile],
 ) -> dict[str, Any]:

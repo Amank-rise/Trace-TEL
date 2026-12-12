@@ -139,7 +139,7 @@ start_local.bat
 | **UI components** | Radix UI primitives, Lucide icons |
 | **Data tables** | TanStack Table v8 + Virtual v3 |
 | **Graph** | Cytoscape.js 3.29 (interactive multi-entity link graph with Ring/Cluster/Hierarchy layouts and source-row drill-down) |
-| **Map** | MapLibre GL 5 (air-gapped offline cell-site tower/sector map with trajectory time-slider; zero external tile calls) |
+| **Map** | MapLibre GL 5 (air-gapped offline tower/sector map, timestamped trajectory playback, and qualified short-hop handover indicators; zero external tile calls) |
 | **Charts** | Apache ECharts 6 (hourly/night IST activity, call duration distribution, IPDR protocol breakdown) |
 | **State** | TanStack Query v5 (staleTime: Infinity), Zustand |
 | **Backend** | Python 3.12, FastAPI 0.111, uvicorn |
@@ -195,6 +195,20 @@ chmod +x scripts/export_offline_bundle.sh
 - **Evidence vault:** Original uploaded files are stored immutably; never modified after write.
 - **Reports:** Artifacts are case-authorized, stored atomically, and hash-checked on download. PDF creation requires native WeasyPrint libraries.
 - **No external network calls:** Verified by Playwright test (`test_offline.spec.ts`).
+- **Identifier analysis:** Case-scoped IMEI/number association summaries and common MSISDN/IMEI comparisons across selected tower dumps include source-file and row drill-down.
+- **IPDR:** Ingestion validates IPv4/IPv6 addresses and preserves source/destination ports; split CDR date/time columns are combined without discarding the original values.
+
+---
+
+## Synthetic Bihar Test Fixtures
+
+Generate local-only, fictional telecom CSV fixtures with deterministic scenario rows:
+
+```powershell
+python scripts\generate_indian_telecom_test_data.py
+```
+
+By default, files are written to `sample_data\`; pass `--output-dir` and `--seed` to choose another location or repeat a dataset. The generator creates 50 Bihar cell-site reference rows, 2,500 Airtel-style CDR rows with six preamble lines and 2% duplicate rows, two 5,000-row tower dumps, and 3,000 IPDR sessions with IPv6 source addresses. The planted relationships are test data only and must not be interpreted as real subscriber or location records.
 
 ---
 
@@ -220,11 +234,11 @@ npx playwright test ../tests/playwright/
 |---|---|---|
 | 1 — Scaffold | Partial | Core Docker Compose services build and pass local health checks; production deployment, backup, and restore validation remain |
 | 2 — Auth & Audit | Partial | Explicit bootstrap credentials, cookie authentication, RBAC, and hash-chain logging exist; local PostgreSQL migration and admin bootstrap are verified; concurrency testing remains |
-| 3 — Synthetic Generator | Partial | Generator, planted synthetic scenario, and cell-site seed exist |
-| 4 — Ingestion Engine | Partial | CSV/XLSX detection, conservative mapping, reusable templates, atomic evidence/derived writes, and cell-site provenance exist; live PostgreSQL rollback and deployment verification remain |
-| 5 — Domain Analytics | In progress | Case-scoped summary, timeline, contact/IPDR/tower views, hourly/night charts, silent-gap & short-burst detectors, link graph, offline tower trajectory, subscriber comparison, and bounded correlations exist; large-scale load testing remains |
+| 3 — Synthetic Generator | Partial | Existing case generator plus deterministic Bihar CDR, IPDR, tower-dump, and cell-site fixture generator with planted test relationships |
+| 4 — Ingestion Engine | Partial | CSV/XLSX detection, 25-row preamble scan, split-date/time CDR handling, IPv4/IPv6 and port validation, reusable templates, atomic evidence/derived writes, and cell-site provenance exist; live PostgreSQL rollback and deployment verification remain |
+| 5 — Domain Analytics | In progress | Case-scoped summary, timeline, contact/IPDR/tower views, hourly/night charts, silent-gap & short-burst detectors, source-linked IMEI/number associations, common identifiers across selected tower dumps, offline timestamped trajectory playback, subscriber comparison, and bounded correlations exist; large-scale load testing remains |
 | 6 — Correlation Engine | In progress | Five deterministic source-linked rules, triage filters, and analyst review APIs exist; live database concurrency testing remains |
-| 7 — Responsive UI | In progress | Split-screen radar login, tactical sidebar shell, drag-and-drop evidence & cell-site intake, Intel Studio (ECharts, Cytoscape, offline MapLibre GL, Compare), Correlation Triage, Case Logbook, Audit Chain UI, one-click demo loader, and report downloads are implemented; browser E2E acceptance testing remains |
+| 7 — Responsive UI | In progress | Split-screen radar login, tactical sidebar shell, drag-and-drop evidence & cell-site intake, Intel Studio (ECharts, Cytoscape, offline MapLibre GL, IMEI Tracker, tower-dump comparison, Compare), Correlation Triage, Case Logbook, Audit Chain UI, one-click demo loader, and report downloads are implemented; browser E2E acceptance testing remains |
 | 8 — Report Generator | In progress | Persisted PDF/XLSX artifacts, manifests, atomic storage, and hash-verified authorized downloads exist; live PostgreSQL and Docker PDF validation remain |
 | 9 — Test Suite | In progress | 120 backend tests pass; frontend TypeScript/Vite build passes; local PostgreSQL 16 migration, WeasyPrint PDF, and HTTP endpoints verified; Playwright browser E2E, adversarial, and performance validation remain |
 | 10 — Documentation | In progress | Data caveats, report handling, and current implementation limits are documented; complete user and handover guides remain |

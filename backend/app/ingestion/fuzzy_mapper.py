@@ -77,6 +77,7 @@ CDR_ALIASES: dict[str, list[str]] = {
         "duration_seconds", "call_duration_sec", "duration_in_sec",
         "seconds", "call_time", "calltime", "talktimeseconds",
         "duration_sec", "duration_in_seconds", "call_duration_seconds",
+        "dur_s", "dur(s)",
     ],
     "duration_min": [
         "duration_min", "duration_mins", "duration_minutes",
@@ -158,11 +159,13 @@ IPDR_ALIASES: dict[str, list[str]] = {
         "bytes_uplink", "bytesuplink", "up_bytes", "upbytes", "bytes_ul",
         "bytesul", "tx_bytes", "txbytes", "upload_bytes", "uploadbytes",
         "bytes_sent", "bytessent",
+        "uplink_bytes", "uplinkbytes",
     ],
     "bytes_downlink": [
         "bytes_downlink", "bytesdownlink", "down_bytes", "downbytes",
         "bytes_dl", "bytesdl", "rx_bytes", "rxbytes", "download_bytes",
         "downloadbytes", "bytes_received", "bytesreceived",
+        "downlink_bytes", "downlinkbytes",
     ],
     "cell_id_norm": [
         "cell_id", "cellid", "cgi", "ecgi", "tower_cgi", "towercgi",

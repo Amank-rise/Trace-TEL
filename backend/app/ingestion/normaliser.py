@@ -368,6 +368,72 @@ def normalise_dataframe(
         dtype=pl.Utf8,
     )
 
+    # Some operator exports split the call start across independent Date and
+    # Time columns. Keep both original values in raw_row_json while deriving
+    # the canonical timestamp only when no explicit timestamp mapping exists.
+    if dataset_type == "CDR" and not any(
+        mapping.canonical_field == "start_time_utc" for mapping in column_mappings
+    ):
+        normalized_headers = {
+            re.sub(r"[^a-z0-9]", "", column.lower()): column
+            for column in df.columns
+        }
+        date_column = next(
+            (
+                normalized_headers[name]
+                for name in ("date", "calldate", "recorddate")
+                if name in normalized_headers
+            ),
+            None,
+        )
+        time_column = next(
+            (
+                normalized_headers[name]
+                for name in ("time", "calltime", "recordtime")
+                if name in normalized_headers
+            ),
+            None,
+        )
+        if date_column and time_column:
+            dates = df[date_column].cast(pl.Utf8, strict=False).to_list()
+            times = df[time_column].cast(pl.Utf8, strict=False).to_list()
+            timestamps = [
+                f"{date.strip()} {time.strip()}"
+                if date and time and date.strip() and time.strip()
+                else None
+                for date, time in zip(dates, times)
+            ]
+            df = df.with_columns(
+                pl.Series(name="start_time_utc", values=timestamps, dtype=pl.Utf8)
+            )
+            column_mappings = [
+                *[
+                    mapping
+                    for mapping in column_mappings
+                    if mapping.source_col not in (date_column, time_column)
+                ],
+                ColumnMapping(
+                    source_col=date_column,
+                    canonical_field=None,
+                    confidence=1.0,
+                    match_method="derived",
+                    candidate_fields=["start_time_utc"],
+                ),
+                ColumnMapping(
+                    source_col=time_column,
+                    canonical_field=None,
+                    confidence=1.0,
+                    match_method="derived",
+                    candidate_fields=["start_time_utc"],
+                ),
+                ColumnMapping(
+                    source_col="start_time_utc",
+                    canonical_field="start_time_utc",
+                    confidence=1.0,
+                    match_method="normalized_exact",
+                ),
+            ]
+
     # ------------------------------------------------------------------
     # Step 2 — Add source_row_num (1-based)
     # ------------------------------------------------------------------

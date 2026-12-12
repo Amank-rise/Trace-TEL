@@ -148,6 +148,20 @@ class TestPreambleDetector:
         idx, delimiter = detect_header_row(csv_content)
         assert idx == 6
 
+    def test_header_on_last_scanned_line_is_detected(self):
+        from app.ingestion.preamble_detector import detect_header_row
+
+        preamble = "".join(f"Operator metadata row {index}\n" for index in range(24))
+        csv_content = (
+            preamble
+            + "Calling No,Called No,Date,Time,Dur(s),Call Type,First Cell ID,Last Cell ID,IMEI,IMSI\n"
+            + "+919801112233,+919804445566,15/06/2024,22:09:48,12,MO,PAT-001,PAT-002,356938035643809,404100000000001\n"
+        ).encode()
+
+        index, delimiter = detect_header_row(csv_content)
+        assert index == 24
+        assert delimiter == ","
+
     def test_format_c_pipe_delimiter(self):
         """Vi/BSNL pipe-delimited CSV — delimiter should be detected as '|'."""
         from app.ingestion.preamble_detector import detect_header_row
@@ -533,6 +547,63 @@ class TestDurationAndNetworkNormalisation:
         assert normalized["start_time_utc"][0] == "2024-01-01T10:00:00+00:00"
         assert normalized["call_type"][0] == "VOICE"
         assert json.loads(normalized["raw_row_json"][0])["duration"] == "1.5 min"
+
+    def test_split_date_time_cdr_columns_normalize_and_keep_raw_values(self):
+        from app.ingestion.fuzzy_mapper import map_columns
+        from app.ingestion.normaliser import normalise_dataframe
+
+        df = pl.DataFrame([{
+            "Calling No": "+919801112233",
+            "Called No": "+919804445566",
+            "Date": "15/06/2024",
+            "Time": "22:09:48",
+            "Dur(s)": "12",
+            "Call Type": "MO",
+            "First Cell ID": "PAT-001",
+            "Last Cell ID": "PAT-002",
+            "IMEI": "356938035643809",
+            "IMSI": "404100000000001",
+        }])
+        normalized, quality = normalise_dataframe(
+            df, map_columns(df.columns, "CDR"), "CDR", "split-date-time"
+        )
+
+        assert normalized["start_time_utc"][0] == "2024-06-15T16:39:48+00:00"
+        assert normalized["duration_sec"][0] == 12.0
+        assert quality["valid_rows"] == 1
+        assert quality["unmapped_columns"] == []
+        raw = json.loads(normalized["raw_row_json"][0])
+        assert raw["Date"] == "15/06/2024"
+        assert raw["Time"] == "22:09:48"
+
+    def test_ipv6_ipdr_and_valid_ports_are_preserved(self):
+        from app.ingestion.fuzzy_mapper import map_columns
+        from app.ingestion.normaliser import (
+            FLAG_INVALID_IP_ADDRESS,
+            FLAG_INVALID_NUMERIC,
+            normalise_dataframe,
+        )
+
+        df = pl.DataFrame([{
+            "subscriber_id": "+919801112233",
+            "source_ip": "2409:40e4:2010:66d6::1",
+            "destination_ip": "2001:4860:4860::8888",
+            "source_port": "3478",
+            "destination_port": "443",
+            "up_bytes": "1000",
+            "down_bytes": "2500",
+            "session_start": "2024-06-15T22:10:30Z",
+        }])
+        normalized, quality = normalise_dataframe(
+            df, map_columns(df.columns, "IPDR"), "IPDR", "ipv6-ipdr"
+        )
+
+        assert normalized["src_ip"][0] == "2409:40e4:2010:66d6::1"
+        assert normalized["dst_ip"][0] == "2001:4860:4860::8888"
+        assert normalized["src_port"][0] == 3478
+        assert normalized["dst_port"][0] == 443
+        assert quality["flag_counts"].get(FLAG_INVALID_IP_ADDRESS, 0) == 0
+        assert quality["flag_counts"].get(FLAG_INVALID_NUMERIC, 0) == 0
 
 
 class TestCellSiteReferenceNormalization:

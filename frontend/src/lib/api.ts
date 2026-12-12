@@ -391,6 +391,46 @@ export interface TrajectoryResult {
   limitations: string[];
 }
 
+export interface ImeiTrackerResult {
+  links: Array<{
+    subscriber_id: string;
+    imei: string;
+    finding_types: string[];
+    linked_subscribers: string[];
+    linked_imeis: string[];
+    cdr_count: number;
+    tower_hit_count: number;
+    first_seen_utc: string | null;
+    last_seen_utc: string | null;
+    source_ref_count: number;
+    source_refs: Array<SourceRef & {
+      original_filename: string | null;
+      dataset_type: string;
+      timestamp_utc: string | null;
+    }>;
+  }>;
+  limitations: string[];
+}
+
+export interface CommonTowerIdentifierResult {
+  selected_files: Array<{ file_id: string; original_filename: string | null }>;
+  identifiers: Array<{
+    identifier_type: 'MSISDN' | 'IMEI';
+    identifier: string;
+    dump_count: number;
+    first_observation_delta_seconds: number | null;
+    files: Array<{
+      file_id: string;
+      original_filename: string | null;
+      first_seen_utc: string | null;
+      last_seen_utc: string | null;
+      source_ref_count: number;
+      source_refs: Array<SourceRef & { timestamp_utc: string | null }>;
+    }>;
+  }>;
+  limitations: string[];
+}
+
 export interface AnalystNoteRecord {
   note_id: string;
   case_id: string;

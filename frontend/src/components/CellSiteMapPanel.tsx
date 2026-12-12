@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { ChevronLeft, ChevronRight, Loader2, MapPin, Pause, Play } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, ChevronRight, Loader2, MapPin, Pause, Play } from 'lucide-react';
 import {
   apiClient,
   errorMessage,
@@ -95,6 +95,48 @@ function buildGraticule(sites: TrajectorySite[]) {
   return { type: 'FeatureCollection' as const, features };
 }
 
+function distanceMeters(a: TrajectoryPoint, b: TrajectoryPoint): number {
+  const radians = (degrees: number) => (degrees * Math.PI) / 180;
+  const latDelta = radians(b.latitude - a.latitude);
+  const lonDelta = radians(b.longitude - a.longitude);
+  const lat1 = radians(a.latitude);
+  const lat2 = radians(b.latitude);
+  const haversine =
+    Math.sin(latDelta / 2) ** 2
+    + Math.cos(lat1) * Math.cos(lat2) * Math.sin(lonDelta / 2) ** 2;
+  return 6_371_000 * 2 * Math.atan2(Math.sqrt(haversine), Math.sqrt(1 - haversine));
+}
+
+function possiblePingPongLegs(points: TrajectoryPoint[]): Array<[TrajectoryPoint, TrajectoryPoint]> {
+  const legs: Array<[TrajectoryPoint, TrajectoryPoint]> = [];
+  for (let index = 0; index + 2 < points.length; index += 1) {
+    const first = points[index];
+    const middle = points[index + 1];
+    const last = points[index + 2];
+    const firstTime = first.timestamp_utc ? Date.parse(first.timestamp_utc) : NaN;
+    const middleTime = middle.timestamp_utc ? Date.parse(middle.timestamp_utc) : NaN;
+    const lastTime = last.timestamp_utc ? Date.parse(last.timestamp_utc) : NaN;
+    const shortIntervals =
+      Number.isFinite(firstTime)
+      && Number.isFinite(middleTime)
+      && Number.isFinite(lastTime)
+      && middleTime >= firstTime
+      && lastTime >= middleTime
+      && middleTime - firstTime < 120_000
+      && lastTime - middleTime < 120_000;
+    if (
+      first.cell_id === last.cell_id
+      && first.cell_id !== middle.cell_id
+      && shortIntervals
+      && distanceMeters(first, middle) <= 2_000
+      && distanceMeters(middle, last) <= 2_000
+    ) {
+      legs.push([first, middle], [middle, last]);
+    }
+  }
+  return legs;
+}
+
 export function CellSiteMapPanel({
   caseId,
   initialSubscriber = '',
@@ -108,6 +150,7 @@ export function CellSiteMapPanel({
   const [trajectory, setTrajectory] = useState<TrajectoryResult | null>(null);
   const [sliderIndex, setSliderIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [routePlaybackEnabled, setRoutePlaybackEnabled] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -141,6 +184,11 @@ export function CellSiteMapPanel({
     [points, sliderIndex],
   );
   const currentPoint = points.length > 0 ? points[Math.min(sliderIndex, points.length - 1)] : null;
+  const pingPongLegs = useMemo(() => possiblePingPongLegs(points), [points]);
+  const pingPongStops = useMemo(
+    () => new Set(pingPongLegs.flatMap((leg) => [leg[0], leg[1]])),
+    [pingPongLegs],
+  );
 
   useEffect(() => {
     if (!playing || points.length <= 1) return;
@@ -243,6 +291,52 @@ export function CellSiteMapPanel({
           'line-color': '#38bdf8',
           'line-width': 2.5,
           'line-dasharray': [2, 1.5],
+        },
+      });
+
+      map.addSource('trajectory-stops', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: 'trajectory-stop-dots',
+        type: 'circle',
+        source: 'trajectory-stops',
+        paint: {
+          'circle-radius': 4,
+          'circle-color': '#7dd3fc',
+          'circle-stroke-width': 1,
+          'circle-stroke-color': '#082f49',
+        },
+      });
+      map.addLayer({
+        id: 'trajectory-stop-labels',
+        type: 'symbol',
+        source: 'trajectory-stops',
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-size': 9,
+          'text-offset': [0, 1.3],
+          'text-allow-overlap': false,
+        },
+        paint: {
+          'text-color': '#bae6fd',
+          'text-halo-color': '#060b14',
+          'text-halo-width': 1,
+        },
+      });
+      map.addSource('ping-pong-legs', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: 'ping-pong-leg-lines',
+        type: 'line',
+        source: 'ping-pong-legs',
+        paint: {
+          'line-color': '#fb923c',
+          'line-width': 3,
+          'line-dasharray': [1, 1.5],
         },
       });
 
@@ -367,10 +461,12 @@ export function CellSiteMapPanel({
     const map = mapRef.current;
     if (!map || !map.isStyleLoaded()) return;
     const trajSrc = map.getSource('trajectory') as maplibregl.GeoJSONSource | undefined;
+    const stopsSrc = map.getSource('trajectory-stops') as maplibregl.GeoJSONSource | undefined;
+    const pingPongSrc = map.getSource('ping-pong-legs') as maplibregl.GeoJSONSource | undefined;
     const activeSrc = map.getSource('active-point') as maplibregl.GeoJSONSource | undefined;
     if (trajSrc) {
       trajSrc.setData(
-        activePoints.length >= 2
+        routePlaybackEnabled && activePoints.length >= 2
           ? {
               type: 'FeatureCollection',
               features: [
@@ -386,6 +482,42 @@ export function CellSiteMapPanel({
             }
           : { type: 'FeatureCollection', features: [] },
       );
+    }
+    if (stopsSrc) {
+      stopsSrc.setData({
+        type: 'FeatureCollection',
+        features: routePlaybackEnabled ? activePoints.map((point, index) => ({
+          type: 'Feature' as const,
+          properties: {
+            cell_id: point.cell_id,
+            timestamp_utc: point.timestamp_utc,
+            label: point.timestamp_utc
+              ? `${point.timestamp_utc.slice(11, 19)} UTC`
+              : 'Time unavailable',
+            stop_index: index + 1,
+          },
+          geometry: {
+            type: 'Point' as const,
+            coordinates: [point.longitude, point.latitude] as [number, number],
+          },
+        })) : [],
+      });
+    }
+    if (pingPongSrc) {
+      pingPongSrc.setData({
+        type: 'FeatureCollection',
+        features: routePlaybackEnabled ? pingPongLegs.map(([from, to], index) => ({
+          type: 'Feature' as const,
+          properties: { index },
+          geometry: {
+            type: 'LineString' as const,
+            coordinates: [
+              [from.longitude, from.latitude],
+              [to.longitude, to.latitude],
+            ] as [number, number][],
+          },
+        })) : [],
+      });
     }
     if (activeSrc) {
       activeSrc.setData(
@@ -412,7 +544,7 @@ export function CellSiteMapPanel({
         });
       }
     }
-  }, [activePoints, currentPoint, playing]);
+  }, [activePoints, currentPoint, pingPongLegs, playing, routePlaybackEnabled]);
 
   return (
     <div className="tt-enter space-y-4">
@@ -462,6 +594,18 @@ export function CellSiteMapPanel({
               <span className="tabular-nums text-slate-500">
                 {trajectory.cell_sites.length} mapped towers · {points.length} sequence events
               </span>
+              <label className="flex items-center gap-2 font-medium">
+                <input
+                  type="checkbox"
+                  checked={routePlaybackEnabled}
+                  onChange={(event) => {
+                    setRoutePlaybackEnabled(event.target.checked);
+                    setPlaying(false);
+                  }}
+                  className="accent-cyan-500"
+                />
+                Route playback and stop timestamps
+              </label>
             </div>
             <div
               ref={mapContainerRef}
@@ -499,7 +643,7 @@ export function CellSiteMapPanel({
                       if (!playing && sliderIndex >= points.length - 1) setSliderIndex(0);
                       setPlaying((p) => !p);
                     }}
-                    disabled={points.length <= 1}
+                    disabled={points.length <= 1 || !routePlaybackEnabled}
                   >
                     {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
                     {playing ? 'Pause' : 'Play'}
@@ -519,12 +663,39 @@ export function CellSiteMapPanel({
                 min={0}
                 max={points.length - 1}
                 value={sliderIndex}
+                disabled={!routePlaybackEnabled}
                 onChange={(e) => {
                   setPlaying(false);
                   setSliderIndex(Number(e.target.value));
                 }}
                 className="w-full accent-sky-500"
               />
+              {routePlaybackEnabled && (
+                <ol className="max-h-56 space-y-1 overflow-y-auto border-t border-slate-200 pt-2 text-xs dark:border-slate-700">
+                  {activePoints.map((point, index) => {
+                    const isPingPong = pingPongStops.has(point);
+                    return (
+                      <li key={`${point.source_ref.file_id}-${point.source_ref.source_row_num}-${index}`} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded px-2 py-1 even:bg-slate-100/70 dark:even:bg-slate-900/50">
+                        <span className="w-8 shrink-0 font-mono text-slate-500">{index + 1}.</span>
+                        <span className="font-mono">{point.timestamp_utc || 'Time unavailable'}</span>
+                        <span className="font-mono text-cyan-700 dark:text-cyan-300">{point.cell_id}</span>
+                        <span>{point.site_address || point.operator || 'Tower reference'}</span>
+                        {isPingPong && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-orange-500/10 px-2 py-0.5 font-medium text-orange-700 dark:text-orange-300">
+                            <AlertTriangle className="h-3 w-3" />
+                            Possible Handover / Ping-Pong
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
+              {pingPongLegs.length > 0 && (
+                <p className="mt-2 text-xs text-orange-700 dark:text-orange-300">
+                  Highlighted dashed orange legs indicate an A→B→A pattern on nearby cell references within two minutes per interval. This can reflect network handover behavior and is not evidence of physical travel.
+                </p>
+              )}
             </div>
           )}
 

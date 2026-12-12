@@ -41,6 +41,7 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Smartphone,
   Sun,
   UploadCloud,
   X,
@@ -87,6 +88,8 @@ import { CaseNotesPanel } from './components/CaseNotesPanel';
 import { CellSiteMapPanel } from './components/CellSiteMapPanel';
 import { CompareSubscribersPanel } from './components/CompareSubscribersPanel';
 import { NetworkGraphPanel } from './components/NetworkGraphPanel';
+import { ImeiTrackerPanel } from './components/ImeiTrackerPanel';
+import { TowerCommonDumpsPanel } from './components/TowerCommonDumpsPanel';
 
 type CaseTab = 'evidence' | 'analytics' | 'findings' | 'notes' | 'reports';
 type AnalyticsView =
@@ -95,6 +98,7 @@ type AnalyticsView =
   | 'graph'
   | 'map'
   | 'compare'
+  | 'imei'
   | 'timeline'
   | 'cdr'
   | 'ipdr'
@@ -431,6 +435,7 @@ function SidebarNav({
                     ['cdr', 'CDR Contacts', <Phone key="cd" className="h-3.5 w-3.5" />],
                     ['ipdr', 'IPDR Endpoints', <Globe key="ip" className="h-3.5 w-3.5" />],
                     ['tower', 'Tower Hits', <Radio key="tw" className="h-3.5 w-3.5" />],
+                    ['imei', 'Shadow / IMEI Tracker', <Smartphone key="imei" className="h-3.5 w-3.5" />],
                   ] as const
                 ).map(([viewKey, label, icon]) => (
                   <Link
@@ -1405,6 +1410,7 @@ function AnalyticsPanel({
     ['graph', 'Link graph', <Network key="g" className="h-3.5 w-3.5" />],
     ['map', 'Tower map', <MapPin key="m" className="h-3.5 w-3.5" />],
     ['compare', 'Compare numbers', <GitCompareArrows key="co" className="h-3.5 w-3.5" />],
+    ['imei', 'Shadow / IMEI tracker', <Smartphone key="imei-tab" className="h-3.5 w-3.5" />],
   ] as const;
 
   const forensicTabs = [
@@ -1466,7 +1472,9 @@ function AnalyticsPanel({
         </div>
       </div>
 
-      {view === 'charts' ? (
+      {view === 'imei' ? (
+        <ImeiTrackerPanel caseId={caseId} />
+      ) : view === 'charts' ? (
         <AnalyticsCharts
           caseId={caseId}
           initialSubscriber={subscriber}
@@ -1659,6 +1667,7 @@ function AnalyticsPanel({
           {tower.observations.length === 0 && <p className="py-4 text-sm text-slate-500">No matching tower observations were found.</p>}
         </div>
       )}
+      {view === 'tower' && <TowerCommonDumpsPanel caseId={caseId} />}
     </div>
   );
 }

@@ -11,7 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.service import (
     build_case_summary,
+    build_common_dump_identifiers,
     build_insights,
+    build_imei_tracker,
     build_link_graph,
     build_timeline,
     build_trajectory,
@@ -30,12 +32,14 @@ from app.db.session import get_db
 from app.schemas.analytics import (
     AnalyticsSummaryResponse,
     CompareSubscribersResponse,
+    CommonDumpIdentifiersResponse,
     CorrelationFindingResponse,
     CorrelationFindingsPage,
     CorrelationRunRequest,
     CorrelationRunResponse,
     FindingReviewRequest,
     InsightsResponse,
+    ImeiTrackerResponse,
     LinkGraphResponse,
     TimelineResponse,
     TopContactsResponse,
@@ -603,3 +607,89 @@ async def get_case_trajectory(
         {"point_count": len(result["points"]), "site_count": len(result["cell_sites"])},
     )
     return TrajectoryResponse(**result)
+
+
+@router.get("/imei-tracker", response_model=ImeiTrackerResponse)
+async def get_case_imei_tracker(
+    case_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> ImeiTrackerResponse:
+    datasets = await load_case_datasets(db, case_id)
+    evidence_result = await db.execute(
+        select(EvidenceFile).where(EvidenceFile.case_id == case_id)
+    )
+    evidence_files = [
+        {
+            "file_id": str(item.file_id),
+            "original_filename": item.original_filename,
+            "dataset_type": item.dataset_type,
+        }
+        for item in evidence_result.scalars().all()
+    ]
+    result = build_imei_tracker(datasets, evidence_files)
+    await _audit_analytics_read(
+        db,
+        current_user,
+        case_id,
+        "ANALYTICS_IMEI_TRACKER_VIEW",
+        {"association_count": len(result["links"])},
+    )
+    return ImeiTrackerResponse(**result)
+
+
+@router.get(
+    "/tower/common-identifiers",
+    response_model=CommonDumpIdentifiersResponse,
+)
+async def get_common_tower_dump_identifiers(
+    case_id: uuid.UUID,
+    file_ids: list[uuid.UUID] = Query(..., min_length=2, max_length=20),
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> CommonDumpIdentifiersResponse:
+    selected_ids = list(dict.fromkeys(file_ids))
+    if len(selected_ids) < 2:
+        raise HTTPException(
+            status_code=422,
+            detail="Select at least two distinct tower-dump files.",
+        )
+    evidence_result = await db.execute(
+        select(EvidenceFile).where(
+            EvidenceFile.case_id == case_id,
+            EvidenceFile.dataset_type == "TOWER",
+            EvidenceFile.file_id.in_(selected_ids),
+        )
+    )
+    evidence_files = list(evidence_result.scalars().all())
+    if len(evidence_files) != len(selected_ids):
+        raise HTTPException(
+            status_code=422,
+            detail="Every selected file must be a tower dump in this case.",
+        )
+
+    tower = await load_case_dataset(db, case_id, "TOWER")
+    result = build_common_dump_identifiers(
+        tower,
+        [str(file_id) for file_id in selected_ids],
+        [
+            {
+                "file_id": str(item.file_id),
+                "original_filename": item.original_filename,
+            }
+            for item in evidence_files
+        ],
+    )
+    await _audit_analytics_read(
+        db,
+        current_user,
+        case_id,
+        "ANALYTICS_COMMON_TOWER_IDENTIFIERS_VIEW",
+        {
+            "selected_file_count": len(selected_ids),
+            "identifier_count": len(result["identifiers"]),
+        },
+    )
+    return CommonDumpIdentifiersResponse(**result)

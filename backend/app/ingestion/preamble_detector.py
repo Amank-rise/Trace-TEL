@@ -1,7 +1,7 @@
 """
 Preamble auto-detector for telecom file imports.
 
-Scans the first 30 lines of a CSV/XLSX file and scores each line by the
+Scans the first 25 lines of a CSV/XLSX file and scores each line by the
 density of known telecom field tokens.  The line with the highest score is
 declared the header row.  This handles operator-specific files that prefix
 their data with metadata lines (e.g. Airtel XLSX with 6 preamble rows).
@@ -52,13 +52,14 @@ TELECOM_TOKENS: frozenset[str] = frozenset({
     "latitude", "longitude", "azimuthdeg", "beamwidthdeg",
     "estimatedrangem", "verificationstatus", "verifieddate",
     "sourceprovenance", "radiotechnology",
+    "date", "time", "durs",
     # OpenCelliD database export
     "radio", "net", "area", "cell", "unit", "range", "samples", "created",
     "updated",
 })
 
 # Maximum lines to scan when searching for the header
-_MAX_SCAN_LINES = 30
+_MAX_SCAN_LINES = 25
 
 
 def detect_header_row(

@@ -56,8 +56,11 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 
 # Copy application source and Alembic migrations/configuration.
 COPY backend/app/ ./app/
+COPY backend/scripts/generate_synthetic_case.py ./scripts/generate_synthetic_case.py
+COPY backend/scripts/__init__.py ./scripts/__init__.py
 COPY backend/alembic.ini ./backend/alembic.ini
 COPY migrations/ ./migrations/
+COPY backend/data/cell_site_reference_seed.csv ./data/cell_site_reference_seed.csv
 
 # Create data directories expected by the application
 RUN mkdir -p /app/data/vault /app/data/analytical /app/data/reports

@@ -7,7 +7,9 @@ import polars as pl
 
 from app.analytics.service import (
     build_case_summary,
+    build_common_dump_identifiers,
     build_insights,
+    build_imei_tracker,
     build_link_graph,
     build_timeline,
     build_trajectory,
@@ -212,6 +214,96 @@ def test_tower_observations_explicitly_disclaim_exact_coordinates():
     assert total == 1
     assert observations[0]["sector"] == "1"
     assert "does not establish exact device coordinates" in observations[0]["interpretation"]
+
+
+def test_imei_tracker_returns_shared_imei_with_source_filename_and_row():
+    datasets = {
+        "CDR": pl.DataFrame([
+            {
+                "a_party_norm": "+919801112233",
+                "imei_norm": "356938035643809",
+                "start_time_utc": "2024-06-15T16:00:00+00:00",
+                "validation_flags": [],
+                "file_id": "cdr-1",
+                "source_row_num": 12,
+            },
+            {
+                "a_party_norm": "+919804445566",
+                "imei_norm": "356938035643809",
+                "start_time_utc": "2024-06-15T16:01:00+00:00",
+                "validation_flags": [],
+                "file_id": "cdr-1",
+                "source_row_num": 13,
+            },
+        ]),
+        "TOWER": pl.DataFrame([
+            {
+                "subscriber_id_norm": "+919801112233",
+                "imei_norm": "356938035643809",
+                "event_time_utc": "2024-06-15T16:02:00+00:00",
+                "validation_flags": ["DUPLICATE_ROW"],
+                "file_id": "tower-1",
+                "source_row_num": 9,
+            }
+        ]),
+    }
+
+    result = build_imei_tracker(datasets, [
+        {"file_id": "cdr-1", "original_filename": "calls.csv"},
+    ])
+
+    assert len(result["links"]) == 2
+    first = result["links"][0]
+    assert first["finding_types"] == ["IMEI_SHARED_ACROSS_NUMBERS"]
+    assert first["linked_subscribers"] == ["+919801112233", "+919804445566"]
+    assert first["source_refs"][0]["original_filename"] == "calls.csv"
+    assert first["source_refs"][0]["source_row_num"] in (12, 13)
+
+
+def test_common_tower_dump_finder_intersects_selected_files_and_retains_rows():
+    tower = pl.DataFrame([
+        {
+            "subscriber_id_norm": "+919801112233",
+            "imei_norm": "356938035643809",
+            "event_time_utc": "2024-06-15T16:00:00+00:00",
+            "validation_flags": [],
+            "file_id": "tower-1",
+            "source_row_num": 10,
+        },
+        {
+            "subscriber_id_norm": "+919801112233",
+            "imei_norm": "356938035643809",
+            "event_time_utc": "2024-06-15T16:08:00+00:00",
+            "validation_flags": [],
+            "file_id": "tower-2",
+            "source_row_num": 20,
+        },
+        {
+            "subscriber_id_norm": "+919804445566",
+            "imei_norm": "356938035643810",
+            "event_time_utc": "2024-06-15T16:08:00+00:00",
+            "validation_flags": [],
+            "file_id": "tower-2",
+            "source_row_num": 21,
+        },
+    ])
+
+    result = build_common_dump_identifiers(
+        tower,
+        ["tower-1", "tower-2"],
+        [
+            {"file_id": "tower-1", "original_filename": "scene-1.csv"},
+            {"file_id": "tower-2", "original_filename": "scene-2.csv"},
+        ],
+    )
+
+    assert [(item["identifier_type"], item["identifier"]) for item in result["identifiers"]] == [
+        ("IMEI", "356938035643809"),
+        ("MSISDN", "+919801112233"),
+    ]
+    msisdn = result["identifiers"][1]
+    assert msisdn["first_observation_delta_seconds"] == 480
+    assert msisdn["files"][0]["source_refs"][0]["source_row_num"] == 10
 
 
 def test_analytics_views_apply_aware_time_filters_and_keep_source_references():

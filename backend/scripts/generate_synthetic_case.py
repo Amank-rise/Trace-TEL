@@ -502,7 +502,7 @@ class SyntheticCaseGenerator:
             "_subscriber":    msisdn_b,
             "_session_start": sc["ipdr_session_start"],
             "_session_end":   sc["ipdr_session_start"] + timedelta(seconds=300),
-            "_src_ip":        "172.18.5.33",
+            "_src_ip":        "2409:40e4:2010:66d6::1",
             "_src_port":      51234,
             "_dst_ip":        sc["ipdr_dst_ip"],
             "_dst_port":      sc["ipdr_dst_port"],

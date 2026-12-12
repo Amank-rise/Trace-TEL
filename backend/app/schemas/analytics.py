@@ -155,3 +155,14 @@ class TrajectoryResponse(BaseModel):
     limitations: list[str]
 
 
+class ImeiTrackerResponse(BaseModel):
+    links: list[dict[str, Any]]
+    limitations: list[str]
+
+
+class CommonDumpIdentifiersResponse(BaseModel):
+    selected_files: list[dict[str, Any]]
+    identifiers: list[dict[str, Any]]
+    limitations: list[str]
+
+

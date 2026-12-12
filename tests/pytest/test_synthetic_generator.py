@@ -12,6 +12,7 @@ The tests use `volume='small'` and a fixed seed for speed and reproducibility.
 from __future__ import annotations
 
 import csv
+import ipaddress
 import pathlib
 import sys
 import tempfile
@@ -297,6 +298,18 @@ class TestCDRIPDRBurstChain:
             f"Expected ≥3 IPDR sessions to {_CMD_IP} (Day-3, Day-1, Day-0). "
             f"Found: {len(cmd_sessions)}."
         )
+
+    def test_planted_post_call_session_uses_valid_ipv6(self, all_paths: dict[str, pathlib.Path]) -> None:
+        ipdr_rows = _load_csv(all_paths["format_a_jio_ipdr.csv"])
+        planted = [
+            row for row in ipdr_rows
+            if row.get("JIO_SUBSCRIBER_ID") == _MSISDN_B
+            and row.get("DEST_IP") == _CMD_IP
+            and row.get("SESSION_START", "").startswith("2024-11-15 22:28:30")
+        ]
+
+        assert len(planted) == 1
+        assert ipaddress.ip_address(planted[0]["SRC_IP"]).version == 6
 
 
 # ---------------------------------------------------------------------------
