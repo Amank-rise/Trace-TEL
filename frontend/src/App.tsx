@@ -89,6 +89,7 @@ import { CellSiteMapPanel } from './components/CellSiteMapPanel';
 import { CompareSubscribersPanel } from './components/CompareSubscribersPanel';
 import { MfaSetupModal } from './components/MfaSetupModal';
 import { NetworkGraphPanel } from './components/NetworkGraphPanel';
+import { QualityReportModal } from './components/QualityReportModal';
 import { ImeiTrackerPanel } from './components/ImeiTrackerPanel';
 import { buildTimeRangeParams, TimeRangeInputs } from './components/TimeRangeInputs';
 import { TowerCommonDumpsPanel } from './components/TowerCommonDumpsPanel';
@@ -564,13 +565,15 @@ function TopCommandBar({
               <div className="relative">
                 <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
                 <input
-                  className="w-64 rounded-lg border border-slate-300/90 bg-white/90 py-1.5 pl-8 pr-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#030712] dark:text-slate-100"
+                  id="quick-subscriber-search"
+                  name="quick_subscriber_search"
+                  className="w-44 xl:w-64 rounded-lg border border-slate-300/90 bg-white/90 py-1.5 pl-8 pr-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#030712] dark:text-slate-100"
                   placeholder="Jump to number (+919876543210)…"
                   value={quickQuery}
                   onChange={(e) => setQuickQuery(e.target.value)}
                 />
               </div>
-              <button className={compactSecondaryButton} disabled={!quickQuery.trim()}>
+              <button className={`${compactSecondaryButton} whitespace-nowrap`} disabled={!quickQuery.trim()}>
                 Trace
               </button>
             </form>
@@ -584,7 +587,7 @@ function TopCommandBar({
         <div className="flex items-center gap-2 text-xs">
           <button
             type="button"
-            className={compactSecondaryButton}
+            className={`${compactSecondaryButton} whitespace-nowrap`}
             onClick={() => setShowMfaModal(true)}
             title="Configure 2-Step Verification (TOTP 2FA)"
           >
@@ -593,20 +596,20 @@ function TopCommandBar({
           </button>
           <button
             type="button"
-            className={compactSecondaryButton}
+            className={`${compactSecondaryButton} whitespace-nowrap`}
             aria-label={`Switch to ${darkMode ? 'light' : 'dark'} theme`}
             onClick={onToggleTheme}
           >
             {darkMode ? <Sun className="h-3.5 w-3.5 text-amber-400" /> : <Moon className="h-3.5 w-3.5 text-slate-600" />}
             <span className="hidden sm:inline">{darkMode ? 'Daylight' : 'Tactical Dark'}</span>
           </button>
-          <span className="hidden items-center gap-2 rounded-lg border border-slate-200 bg-slate-100/70 px-2.5 py-1.5 dark:border-slate-800 dark:bg-[#0a1324] md:inline-flex">
+          <span className="hidden items-center gap-2 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-100/70 px-2.5 py-1.5 dark:border-slate-800 dark:bg-[#0a1324] xl:inline-flex">
             <span className="font-medium">{profile.full_name || profile.username}</span>
             <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-700 dark:text-cyan-300">
               {profile.role}
             </span>
           </span>
-          <button className={compactSecondaryButton} onClick={onLogout}>
+          <button className={`${compactSecondaryButton} whitespace-nowrap`} onClick={onLogout}>
             <LogOut className="h-3.5 w-3.5" />
             Sign out
           </button>
@@ -1222,21 +1225,29 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
                         </span>
                       </td>
                       <td className="px-3 py-3">
-                        <div className="text-xs">
-                          <strong>{valid}</strong> / {total || '—'} valid
-                          <span className="ml-2 text-slate-500">({dupes} dup · {errs} err)</span>
-                        </div>
-                        {total > 0 && (
-                          <div className="mt-1.5 flex h-1.5 w-36 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
-                            <div className="bg-emerald-500 transition-all duration-500" style={{ width: `${validPct}%` }} />
-                            <div className="bg-amber-500 transition-all duration-500" style={{ width: `${errPct}%` }} />
-                          </div>
+                        {file.dataset_type === 'CELL_SITE' ? (
+                          <span className="text-xs text-slate-500">Reference tower table</span>
+                        ) : (
+                          <>
+                            <div className="text-xs">
+                              <strong>{valid}</strong> / {total || '—'} valid
+                              <span className="ml-2 text-slate-500">({dupes} dup · {errs} err)</span>
+                            </div>
+                            {total > 0 && (
+                              <div className="mt-1.5 flex h-1.5 w-36 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                                <div className="bg-emerald-500 transition-all duration-500" style={{ width: `${validPct}%` }} />
+                                <div className="bg-amber-500 transition-all duration-500" style={{ width: `${errPct}%` }} />
+                              </div>
+                            )}
+                          </>
                         )}
                       </td>
                       <td className="max-w-[210px] break-all px-3 py-3 font-mono text-[11px] text-slate-500">{file.sha256_hash}</td>
                       <td className="px-3 py-3">
                         <div className="flex flex-wrap gap-2">
-                          <button className={compactSecondaryButton} onClick={() => void loadQuality(file.file_id)}>Quality</button>
+                          {file.dataset_type !== 'CELL_SITE' && (
+                            <button className={compactSecondaryButton} onClick={() => void loadQuality(file.file_id)}>Quality</button>
+                          )}
                           {canInvestigate && file.dataset_type !== 'CELL_SITE' && (
                             <button className={compactSecondaryButton} onClick={() => void openMapping(file.file_id, file.dataset_type)}>Review mapping</button>
                           )}
@@ -1251,45 +1262,12 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
         )}
       </div>
 
-      <div className={cardClass}>
-        <h2 className="font-semibold">Case-Linked Cell-Site References</h2>
-        <p className="mt-1 text-xs text-slate-500">
-          Coordinates are reference estimates or source-provided values; they do not prove a device’s exact location.
-        </p>
-        {cellSites?.attribution && <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">{cellSites.attribution}</p>}
-        {!cellSites || cellSites.items.length === 0 ? (
-          <p className="mt-3 text-sm text-slate-500">No cell-site reference records are linked to evidence in this case.</p>
-        ) : (
-          <div className={`mt-3 ${tableWrapClass}`}>
-            <table className="w-full min-w-[650px] text-left text-sm tabular-nums">
-              <thead><tr className={tableHeadRowClass}><th className="px-3 py-2.5">Cell ID</th><th className="px-3 py-2.5">Latitude / longitude</th><th className="px-3 py-2.5">Status</th><th className="px-3 py-2.5">Source evidence</th></tr></thead>
-              <tbody>
-                {cellSites.items.map((site) => (
-                  <tr key={site.cell_id_norm} className={tableBodyRowClass}>
-                    <td className="px-3 py-2.5 font-mono">{site.cell_id_norm}</td>
-                    <td className="px-3 py-2.5">{site.latitude ?? '—'}, {site.longitude ?? '—'}</td>
-                    <td className="px-3 py-2.5">{site.verification_status}</td>
-                    <td className="px-3 py-2.5 font-mono text-xs">{site.source_evidence_file_id || '—'}<div className="text-slate-500">{site.source_provenance}</div></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {cellSites.total > cellSites.items.length && <p className="px-3 py-2 text-xs text-slate-500">Showing {cellSites.items.length} of {cellSites.total} references.</p>}
-          </div>
-        )}
-      </div>
-
       {quality && (
-        <div className={cardClass}>
-          <h2 className="font-semibold">Quality Breakdown</h2>
-          <div className="mt-3 grid gap-3 text-sm sm:grid-cols-4">
-            <Metric label="Total rows" value={quality.total_rows} />
-            <Metric label="Valid rows" value={quality.valid_rows} />
-            <Metric label="Duplicates" value={quality.duplicate_rows} />
-            <Metric label="Rows with errors" value={quality.error_rows} />
-          </div>
-          <p className="mt-3 font-mono text-xs text-slate-500">Flag counts: {JSON.stringify(quality.flag_counts)}</p>
-        </div>
+        <QualityReportModal
+          quality={quality}
+          file={files.find((item) => item.file_id === quality.file_id)}
+          onClose={() => setQuality(null)}
+        />
       )}
 
       {selectedFile && canInvestigate && (
@@ -1337,6 +1315,34 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
           </div>
         </form>
       )}
+
+      <div className={cardClass}>
+        <h2 className="font-semibold">Case-Linked Cell-Site References</h2>
+        <p className="mt-1 text-xs text-slate-500">
+          Coordinates are reference estimates or source-provided values; they do not prove a device’s exact location.
+        </p>
+        {cellSites?.attribution && <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">{cellSites.attribution}</p>}
+        {!cellSites || cellSites.items.length === 0 ? (
+          <p className="mt-3 text-sm text-slate-500">No cell-site reference records are linked to evidence in this case.</p>
+        ) : (
+          <div className={`mt-3 max-h-72 overflow-y-auto ${tableWrapClass}`}>
+            <table className="w-full min-w-[650px] text-left text-sm tabular-nums">
+              <thead><tr className={tableHeadRowClass}><th className="px-3 py-2.5">Cell ID</th><th className="px-3 py-2.5">Latitude / longitude</th><th className="px-3 py-2.5">Status</th><th className="px-3 py-2.5">Source evidence</th></tr></thead>
+              <tbody>
+                {cellSites.items.map((site) => (
+                  <tr key={site.cell_id_norm} className={tableBodyRowClass}>
+                    <td className="px-3 py-2.5 font-mono">{site.cell_id_norm}</td>
+                    <td className="px-3 py-2.5">{site.latitude ?? '—'}, {site.longitude ?? '—'}</td>
+                    <td className="px-3 py-2.5">{site.verification_status}</td>
+                    <td className="px-3 py-2.5 font-mono text-xs">{site.source_evidence_file_id || '—'}<div className="text-slate-500">{site.source_provenance}</div></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {cellSites.total > cellSites.items.length && <p className="px-3 py-2 text-xs text-slate-500">Showing {cellSites.items.length} of {cellSites.total} references.</p>}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
