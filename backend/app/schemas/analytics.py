@@ -13,6 +13,20 @@ class AnalyticsSummaryResponse(BaseModel):
     limitations: list[str]
 
 
+class TopEntitiesResponse(BaseModel):
+    subscribers: list[str]
+    cells: list[str]
+
+
+class EntitySuggestion(BaseModel):
+    kind: str
+    value: str
+
+
+class EntitySuggestionResponse(BaseModel):
+    items: list[EntitySuggestion]
+
+
 class TimelineResponse(BaseModel):
     subscriber_id: str
     total_matching: int

@@ -7,6 +7,7 @@ import {
   type LinkGraphEdge,
   type LinkGraphNode,
   type LinkGraphResult,
+  type TopEntitiesResult,
 } from '../lib/api';
 import {
   cardClass,
@@ -140,7 +141,8 @@ export function NetworkGraphPanel({
   const cyRef = useRef<cytoscape.Core | null>(null);
   const layoutRef = useRef<cytoscape.Layouts | null>(null);
 
-  const [subscriber, setSubscriber] = useState(initialSubscriber || '+919876543210');
+  const [subscriber, setSubscriber] = useState(initialSubscriber);
+  const [suggestions, setSuggestions] = useState<TopEntitiesResult>({ subscribers: [], cells: [] });
   const [startTime, setStartTime] = useState(initialStartTime);
   const [endTime, setEndTime] = useState(initialEndTime);
   const [maxNodes, setMaxNodes] = useState(25);
@@ -195,8 +197,11 @@ export function NetworkGraphPanel({
   }
 
   useEffect(() => {
+    apiClient.get<TopEntitiesResult>(`/cases/${caseId}/analytics/top-entities`)
+      .then(({ data }) => setSuggestions(data))
+      .catch((requestError: unknown) => setError(errorMessage(requestError)));
     void load({
-      subscriber: initialSubscriber || '+919876543210',
+      subscriber: initialSubscriber,
       startTime: initialStartTime,
       endTime: initialEndTime,
     });
@@ -444,7 +449,7 @@ export function NetworkGraphPanel({
               Focus phone number (blank = whole case top links)
               <input
                 className={`${inputClass} mt-1 font-mono`}
-                placeholder="+919876543210"
+                placeholder="Subscriber identifier (optional)"
                 value={subscriber}
                 onChange={(e) => setSubscriber(e.target.value)}
               />
@@ -503,14 +508,9 @@ export function NetworkGraphPanel({
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/70 pt-3 dark:border-slate-800">
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="mr-1 font-medium text-slate-500">Quick focus:</span>
-            {[
-              ['Suspect A', '+919876543210'],
-              ['Burner SIM', '+919988776655'],
-              ['Accomplice', '+919871234567'],
-              ['Whole case', ''],
-            ].map(([title, value]) => (
+            {suggestions.subscribers.map((value) => (
               <button
-                key={title}
+                key={value}
                 type="button"
                 className={compactSecondaryButton}
                 onClick={() => {
@@ -518,9 +518,15 @@ export function NetworkGraphPanel({
                   void load({ subscriber: value });
                 }}
               >
-                {title}
+                {value}
               </button>
             ))}
+            <button type="button" className={compactSecondaryButton} onClick={() => {
+              setSubscriber('');
+              void load({ subscriber: '' });
+            }}>
+              Whole case
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 text-xs">

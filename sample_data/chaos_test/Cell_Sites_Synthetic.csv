@@ -1,0 +1,17 @@
+﻿Airtel / Jio sample export - synthetic test records only
+Report category: subscriber activity extract
+Circle reference: generated locally
+Export timestamp: generated at runtime
+Confidentiality label: synthetic test data
+Timezone note: timestamps include mixed local and UTC forms
+Column note: empty fields are intentionally retained
+End of operator metadata; column names follow
+Cell ID,Latitude,Longitude,Azimuth Deg,Beamwidth Deg,Estimated Range M,Operator,Verification Status,Source Provenance
+404-11-4884-45263,34.911776,68.940644,120,120,2174,Jio,ESTIMATED,SYNTHETIC_CHAOS_FIXTURE
+404-11-6328-40477,24.144118,74.572429,240,120,2117,Jio,ESTIMATED,SYNTHETIC_CHAOS_FIXTURE
+404-11-6615-40377,23.377926,82.680264,0,120,2079,Jio,ESTIMATED,SYNTHETIC_CHAOS_FIXTURE
+404-11-8180-35711,29.319273,94.54525,240,120,2146,Airtel,ESTIMATED,SYNTHETIC_CHAOS_FIXTURE
+404-11-6606-43437,25.787627,88.42798,0,120,2483,Jio,ESTIMATED,SYNTHETIC_CHAOS_FIXTURE
+404-11-6567-69052,22.535039,72.469499,120,120,1882,Airtel,ESTIMATED,SYNTHETIC_CHAOS_FIXTURE
+404-11-7576-89126,19.156907,88.088433,120,120,710,Jio,ESTIMATED,SYNTHETIC_CHAOS_FIXTURE
+404-11-3260-22509,34.276915,91.277616,0,120,994,Airtel,ESTIMATED,SYNTHETIC_CHAOS_FIXTURE

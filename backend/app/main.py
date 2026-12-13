@@ -33,6 +33,9 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     """
     from app.db.session import init_db
 
+    from app.core.report_signing import initialize_report_signing_key
+
+    initialize_report_signing_key()
     await init_db()
     await _seed_initial_admin()
 

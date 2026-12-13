@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from pathlib import Path
 import uuid
@@ -15,6 +16,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.audit import log_event
 from app.core.crypto import decrypt_at_rest
+from app.core.report_signing import (
+    canonical_json,
+    sign_bytes,
+    trusted_signing_key_fingerprint,
+    verify_signature,
+)
 from app.core.rbac import (
     get_current_user,
     get_user_case_role,
@@ -28,6 +35,7 @@ from app.reports.service import (
     build_report_manifest,
     write_report_atomic,
 )
+from app.ingestion.vault_writer import read_vault_bytes
 from app.schemas.reports import ReportCreateRequest, ReportGenerateResponse, ReportResponse
 
 logger = logging.getLogger(__name__)
@@ -102,6 +110,19 @@ async def generate_case_report(
         .order_by(EvidenceFile.file_id)
     )
     evidence_files = list(evidence_result.scalars().all())
+    evidence_sha512: dict[str, str] = {}
+    for evidence_file in evidence_files:
+        raw_evidence = read_vault_bytes(evidence_file.vault_storage_path, case_id)
+        actual_sha256 = hashlib.sha256(raw_evidence).hexdigest()
+        if actual_sha256 != evidence_file.sha256_hash:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Evidence vault integrity verification failed for file "
+                    f"{evidence_file.file_id}; report generation was stopped."
+                ),
+            )
+        evidence_sha512[str(evidence_file.file_id)] = hashlib.sha512(raw_evidence).hexdigest()
     finding_result = await db.execute(
         select(CorrelationFinding)
         .where(CorrelationFinding.case_id == case_id)
@@ -119,6 +140,7 @@ async def generate_case_report(
         generated_at=generated_at,
         app_version=settings.APP_VERSION,
         generated_by_username=current_user.username,
+        evidence_sha512=evidence_sha512,
     )
     try:
         content = build_report_bytes(body.report_type, manifest)
@@ -138,6 +160,7 @@ async def generate_case_report(
             report_type=body.report_type,
             content=content,
         )
+        manifest["artifact_signature"] = sign_bytes(content)
         report = Report(
             report_id=report_id,
             case_id=case_id,
@@ -201,6 +224,119 @@ async def generate_case_report(
         download_url=f"/api/v1/cases/{case_id}/reports/{report_id}/download",
     )
     return response
+
+
+@router.get("/{report_id}/verify-signature")
+async def verify_case_report_signature(
+    case_id: uuid.UUID,
+    report_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    result = await db.execute(
+        select(Report).where(
+            Report.report_id == report_id,
+            Report.case_id == case_id,
+        )
+    )
+    report = result.scalar_one_or_none()
+    if report is None:
+        raise HTTPException(status_code=404, detail="Report not found.")
+    if not report.storage_path or not report.report_sha256 or not report.manifest_json:
+        raise HTTPException(status_code=410, detail="Report signature material is unavailable.")
+
+    root = Path(settings.REPORT_PATH).resolve()
+    path = Path(report.storage_path).resolve()
+    try:
+        path.relative_to(root)
+        content = decrypt_at_rest(
+            path.read_bytes(),
+            aad=str(case_id).encode("utf-8"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail="Report artifact location or decryption validation failed.") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=410, detail="The stored report artifact is unavailable.") from exc
+
+    manifest = dict(report.manifest_json)
+    artifact_signature = manifest.get("artifact_signature")
+    manifest_signature = manifest.get("digital_signature")
+    manifest_payload = {
+        key: value
+        for key, value in manifest.items()
+        if key not in {"digital_signature", "artifact_signature"}
+    }
+    manifest_signature_valid = (
+        isinstance(manifest_signature, dict)
+        and verify_signature(
+            canonical_json(manifest_payload),
+            manifest_signature,
+            trusted_signing_key_fingerprint(),
+        )
+    )
+    artifact_signature_valid = (
+        isinstance(artifact_signature, dict)
+        and verify_signature(
+            content,
+            artifact_signature,
+            trusted_signing_key_fingerprint(),
+        )
+        and hashlib.sha256(content).hexdigest() == report.report_sha256
+    )
+    await _audit_report_read(
+        db, current_user, case_id, "REPORT_SIGNATURE_VERIFIED", report_id
+    )
+    return {
+        "verified": manifest_signature_valid and artifact_signature_valid,
+        "manifest_signature_valid": manifest_signature_valid,
+        "artifact_signature_valid": artifact_signature_valid,
+        "algorithm": "Ed25519",
+        "key_fingerprint_sha256": (
+            artifact_signature.get("key_fingerprint_sha256")
+            if isinstance(artifact_signature, dict)
+            else None
+        ),
+        "report_sha256": hashlib.sha256(content).hexdigest(),
+    }
+
+
+@router.get("/{report_id}/signature")
+async def download_case_report_signature(
+    case_id: uuid.UUID,
+    report_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    result = await db.execute(
+        select(Report).where(
+            Report.report_id == report_id,
+            Report.case_id == case_id,
+        )
+    )
+    report = result.scalar_one_or_none()
+    if report is None:
+        raise HTTPException(status_code=404, detail="Report not found.")
+    signature = (report.manifest_json or {}).get("artifact_signature")
+    if not isinstance(signature, dict):
+        raise HTTPException(status_code=410, detail="Detached report signature is unavailable.")
+    await _audit_report_read(db, current_user, case_id, "REPORT_SIGNATURE_DOWNLOADED", report_id)
+    sidecar = {
+        "format": "TRACE-TEL-ED25519-SIGNATURE-1",
+        "report_id": str(report.report_id),
+        "report_type": report.report_type,
+        "report_sha256": report.report_sha256,
+        "signature": signature,
+    }
+    return Response(
+        content=json.dumps(sidecar, sort_keys=True, separators=(",", ":")),
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="trace-tel-{report.report_id}.sig.json"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("", response_model=list[ReportResponse])

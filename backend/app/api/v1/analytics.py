@@ -22,6 +22,7 @@ from app.analytics.service import (
     generate_candidate_findings,
     load_case_dataset,
     load_case_datasets,
+    top_case_entities,
     top_contacts,
     top_ipdr_destinations,
     tower_observations,
@@ -50,6 +51,7 @@ from app.schemas.analytics import (
     ImeiTrackerResponse,
     LinkGraphResponse,
     TimelineResponse,
+    TopEntitiesResponse,
     TopContactsResponse,
     TopIPDRDestinationsResponse,
     TowerObservationsResponse,
@@ -146,6 +148,23 @@ async def get_case_analytics_summary(
         db, current_user, case_id, "ANALYTICS_SUMMARY_VIEW"
     )
     return AnalyticsSummaryResponse.model_validate(summary)
+
+
+@router.get("/top-entities", response_model=TopEntitiesResponse)
+async def get_top_case_entities(
+    case_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> TopEntitiesResponse:
+    datasets = await load_case_datasets(db, case_id)
+    result = top_case_entities(datasets)
+    await _audit_analytics_read(
+        db, current_user, case_id, "ANALYTICS_TOP_ENTITIES_VIEW"
+    )
+    return await _finalize_analytics_response(
+        TopEntitiesResponse, result, db, current_user, case_id
+    )
 
 
 @router.get("/timeline", response_model=TimelineResponse)

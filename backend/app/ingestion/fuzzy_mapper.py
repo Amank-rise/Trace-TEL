@@ -304,7 +304,39 @@ def map_columns(
         normalized_alias_to_canonical.setdefault(_normalize(canonical), set()).add(canonical)
 
     results: list[ColumnMapping] = []
+    normalized_columns = {_normalize(column): column for column in source_columns}
+    split_date_column = next(
+        (
+            normalized_columns[name]
+            for name in ("date", "calldate", "recorddate")
+            if name in normalized_columns
+        ),
+        None,
+    )
+    split_time_column = next(
+        (
+            normalized_columns[name]
+            for name in ("time", "calltime", "recordtime")
+            if name in normalized_columns
+        ),
+        None,
+    )
     for col in source_columns:
+        if (
+            dataset_type.upper() == "CDR"
+            and split_date_column is not None
+            and split_time_column == col
+        ):
+            results.append(
+                ColumnMapping(
+                    source_col=col,
+                    canonical_field=None,
+                    confidence=1.0,
+                    match_method="derived",
+                    candidate_fields=["start_time_utc"],
+                )
+            )
+            continue
         mapping = _map_single_column(
             col,
             normalized_alias_to_canonical,

@@ -2,7 +2,8 @@
 File upload validator: magic bytes detection and size limits.
 
 Validates uploaded files by inspecting raw magic bytes before any parsing.
-Only CSV (UTF-8/Latin-1 text) and XLSX (ZIP/OOXML) files are accepted.
+Supports CSV-like text, XLSX, XLS, and safe ZIP archives containing
+CSV/XLS/XLSX evidence.
 """
 import hashlib
 import io
@@ -13,6 +14,8 @@ from fastapi import UploadFile, HTTPException
 XLSX_MAGIC = b'PK\x03\x04'
 MAX_XLSX_ENTRIES = 10_000
 MAX_XLSX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+MAX_ZIP_ENTRIES = 100
+MAX_ZIP_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
 
 # Default maximum upload size: 500 MB
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024
@@ -26,7 +29,7 @@ async def validate_and_hash_upload(
     Read the entire upload, check magic bytes and size, compute SHA-256.
 
     Returns:
-        (content_bytes, sha256_hex, file_type)  — file_type is 'csv' or 'xlsx'
+        (content_bytes, sha256_hex, file_type)
 
     Raises:
         HTTPException 413  if the file exceeds *max_bytes*.
@@ -40,7 +43,14 @@ async def validate_and_hash_upload(
             detail=f"File exceeds {max_bytes // (1024 * 1024)} MB limit.",
         )
 
-    if content[:4] == XLSX_MAGIC:
+    raw_filename = file.filename
+    filename = raw_filename.lower() if isinstance(raw_filename, str) else ""
+    if filename.endswith(".zip"):
+        _validate_safe_zip(content)
+        file_type = "zip"
+    elif content[:4] == b"\xD0\xCF\x11\xE0":
+        file_type = "xls"
+    elif content[:4] == XLSX_MAGIC:
         _validate_xlsx_container(content)
         file_type = "xlsx"
     elif _is_valid_csv(content):
@@ -48,7 +58,7 @@ async def validate_and_hash_upload(
     else:
         raise HTTPException(
             status_code=400,
-            detail="Unsupported file type. Only CSV and XLSX files are accepted.",
+            detail="Unsupported file type. Upload CSV, TSV, TXT, XLS, XLSX, or ZIP evidence.",
         )
 
     sha256 = hashlib.sha256(content).hexdigest()
@@ -77,6 +87,52 @@ def _validate_xlsx_container(content: bytes) -> None:
             status_code=400,
             detail="The uploaded XLSX file is not a valid OOXML workbook.",
         ) from exc
+
+
+def _validate_safe_zip(content: bytes) -> None:
+    """Validate ZIP archive bounds and reject encrypted or unsafe entries."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            entries = [
+                entry for entry in archive.infolist()
+                if not entry.is_dir()
+            ]
+            if (
+                len(entries) > MAX_ZIP_ENTRIES
+                or sum(entry.file_size for entry in entries) > MAX_ZIP_UNCOMPRESSED_BYTES
+                or any(entry.flag_bits & 0x1 for entry in entries)
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="The ZIP archive is encrypted or exceeds safe parsing limits.",
+                )
+            if not entries:
+                raise HTTPException(status_code=400, detail="The ZIP archive is empty.")
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(status_code=400, detail="The uploaded ZIP is malformed.") from exc
+
+
+def extract_first_supported_zip_entry(content: bytes) -> tuple[bytes, str, str]:
+    """Extract the first in-bounds CSV/TSV/TXT/XLSX/XLS evidence file from ZIP."""
+    supported_suffixes = (".csv", ".tsv", ".txt", ".xlsx", ".xls")
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        for entry in archive.infolist():
+            if entry.is_dir():
+                continue
+            filename = entry.filename.replace("\\", "/").lower()
+            if not filename.endswith(supported_suffixes):
+                continue
+            extracted = archive.read(entry)
+            if filename.endswith(".xlsx") or extracted[:4] == XLSX_MAGIC:
+                _validate_xlsx_container(extracted)
+                return extracted, "xlsx", entry.filename
+            if extracted[:4] == b"\xD0\xCF\x11\xE0":
+                return extracted, "xls", entry.filename
+            return extracted, "csv", entry.filename
+    raise HTTPException(
+        status_code=400,
+        detail="The ZIP archive contains no supported CSV, TSV, TXT, XLS, or XLSX evidence.",
+    )
 
 
 def _is_valid_csv(content: bytes) -> bool:

@@ -95,6 +95,10 @@ class CaseCreate(BaseModel):
     retention_until: Optional[datetime] = Field(None)
 
 
+class CaseBackupRequest(BaseModel):
+    password: str = Field(..., min_length=16, max_length=1024)
+
+
 class CaseResponse(BaseModel):
     model_config = {"from_attributes": True}
 

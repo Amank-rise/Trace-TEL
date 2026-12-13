@@ -9,26 +9,67 @@ POST /api/v1/cases/{case_id}/members     — Add member to case (SUPERVISOR+)
 from __future__ import annotations
 
 import uuid
+import hashlib
+import io
+import json
+import secrets
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path as FilePath
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.audit import log_event
 from app.core.rbac import get_current_user, require_case_access, require_min_role
-from app.db.models import AnalystNote, Case, CaseMember, User
+from app.db.models import AnalystNote, AuditLog, Case, CaseMember, EvidenceFile, User
+from app.ingestion.vault_writer import read_vault_bytes
 from app.db.session import get_db
 from app.schemas.auth import (
     AddCaseMemberRequest,
     AnalystNoteCreate,
     AnalystNotePatch,
     AnalystNoteResponse,
+    CaseBackupRequest,
     CaseCreate,
     CaseResponse,
 )
+from app.analytics.service import load_case_datasets, suggest_case_entities
+from app.schemas.analytics import EntitySuggestion, EntitySuggestionResponse
 
 router = APIRouter(prefix="/api/v1/cases", tags=["Cases"])
+
+
+@router.get(
+    "/{case_id}/entities/suggest",
+    response_model=EntitySuggestionResponse,
+)
+async def suggest_entities(
+    case_id: uuid.UUID,
+    q: str = Query(..., min_length=2, max_length=80),
+    limit: int = Query(default=12, ge=1, le=50),
+    current_user: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> EntitySuggestionResponse:
+    datasets = await load_case_datasets(db, case_id)
+    items = suggest_case_entities(datasets, q, limit)
+    await log_event(
+        db=db,
+        action_type="ENTITY_AUTOCOMPLETE_VIEW",
+        outcome="SUCCESS",
+        actor_id=current_user.user_id,
+        actor_username=current_user.username,
+        actor_role=current_user.role,
+        target_resource=f"/api/v1/cases/{case_id}/entities/suggest",
+        context={"query_length": len(q), "result_count": len(items)},
+    )
+    return EntitySuggestionResponse(
+        items=[EntitySuggestion.model_validate(item) for item in items]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +188,146 @@ async def get_case(
     if case is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found.")
     return CaseResponse.model_validate(case)
+
+
+@router.post(
+    "/{case_id}/backup",
+    summary="Create a password-encrypted case backup archive (SUPERVISOR+)",
+)
+async def create_case_backup(
+    body: CaseBackupRequest,
+    case_id: uuid.UUID = Path(...),
+    current_user: User = Depends(require_min_role("SUPERVISOR")),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    case_result = await db.execute(select(Case).where(Case.case_id == case_id))
+    case = case_result.scalar_one_or_none()
+    if case is None:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    evidence_result = await db.execute(
+        select(EvidenceFile)
+        .where(EvidenceFile.case_id == case_id)
+        .order_by(EvidenceFile.file_id)
+    )
+    evidence_files = list(evidence_result.scalars().all())
+    max_bytes = 512 * 1024 * 1024
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(12)
+    magic = b"TRACE-TEL-BACKUP-1"
+    archive_buffer = io.BytesIO()
+    manifest_items: list[dict[str, str]] = []
+
+    with zipfile.ZipFile(archive_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for evidence_file in evidence_files:
+            raw_bytes = read_vault_bytes(evidence_file.vault_storage_path, case_id)
+            sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            if sha256 != evidence_file.sha256_hash:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Evidence integrity verification failed for {evidence_file.file_id}.",
+                )
+            member_name = f"evidence/{evidence_file.file_id}/{FilePath(evidence_file.original_filename).name}"
+            if archive_buffer.tell() + len(raw_bytes) > max_bytes:
+                raise HTTPException(status_code=413, detail="Case backup exceeds the 512 MB limit.")
+            archive.writestr(member_name, raw_bytes)
+            manifest_items.append(
+                {
+                    "archive_path": member_name,
+                    "sha256": sha256,
+                    "sha512": hashlib.sha512(raw_bytes).hexdigest(),
+                }
+            )
+
+        normalized_root = (
+            FilePath(settings.DUCKDB_PATH) / f"case_{case_id}"
+        ).resolve()
+        if normalized_root.is_dir():
+            for path in sorted(normalized_root.rglob("*.parquet")):
+                resolved = path.resolve()
+                try:
+                    relative = resolved.relative_to(normalized_root)
+                except ValueError as exc:
+                    raise HTTPException(status_code=500, detail="Normalized data path failed validation.") from exc
+                data = resolved.read_bytes()
+                if archive_buffer.tell() + len(data) > max_bytes:
+                    raise HTTPException(status_code=413, detail="Case backup exceeds the 512 MB limit.")
+                member_name = f"normalized/{relative.as_posix()}"
+                archive.writestr(member_name, data)
+                manifest_items.append(
+                    {"archive_path": member_name, "sha256": hashlib.sha256(data).hexdigest(), "sha512": hashlib.sha512(data).hexdigest()}
+                )
+
+        await log_event(
+            db=db,
+            action_type="CASE_BACKUP_CREATED",
+            outcome="SUCCESS",
+            actor_id=current_user.user_id,
+            actor_username=current_user.username,
+            actor_role=current_user.role,
+            target_resource=f"/api/v1/cases/{case_id}/backup",
+            context={"case_id": str(case_id), "evidence_count": len(evidence_files)},
+        )
+        await db.flush()
+        audit_result = await db.execute(
+            select(AuditLog)
+            .where(AuditLog.target_resource.like(f"%{case_id}%"))
+            .order_by(AuditLog.seq_id.asc())
+        )
+        audit_entries = list(audit_result.scalars().all())
+        audit_payload = [
+            {
+                "seq_id": entry.seq_id,
+                "event_time_utc": entry.event_time_utc.isoformat(),
+                "actor_id": str(entry.actor_id) if entry.actor_id else None,
+                "action_type": entry.action_type,
+                "target_resource": entry.target_resource,
+                "outcome": entry.outcome,
+                "context_json": entry.context_json,
+                "prev_entry_hash": entry.prev_entry_hash,
+                "entry_hash": entry.entry_hash,
+            }
+            for entry in audit_entries
+        ]
+        archive.writestr(
+            "metadata/case.json",
+            json.dumps(
+                {
+                    "case_id": str(case.case_id),
+                    "case_number": case.case_number,
+                    "title": case.title,
+                    "status": case.status,
+                    "created_at": case.created_at.isoformat(),
+                    "created_by": str(case.created_by) if case.created_by else None,
+                    "backup_created_at_utc": datetime.now(timezone.utc).isoformat(),
+                },
+                sort_keys=True,
+                default=str,
+            ),
+        )
+        archive.writestr(
+            "audit/case-audit-slice.json",
+            json.dumps(audit_payload, sort_keys=True, default=str),
+        )
+        archive.writestr(
+            "metadata/manifest.json",
+            json.dumps(manifest_items, sort_keys=True, default=str),
+        )
+
+    plaintext = archive_buffer.getvalue()
+    if len(plaintext) > max_bytes:
+        raise HTTPException(status_code=413, detail="Case backup exceeds the 512 MB limit.")
+    key = Scrypt(salt=salt, length=32, n=2**15, r=8, p=1).derive(body.password.encode("utf-8"))
+    encrypted = magic + salt + nonce + AESGCM(key).encrypt(nonce, plaintext, magic)
+    return Response(
+        content=encrypted,
+        media_type="application/vnd.trace-tel.encrypted-backup",
+        headers={
+            "Content-Disposition": f'attachment; filename="case-{case.case_number}.tracetel"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------

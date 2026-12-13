@@ -111,7 +111,7 @@ export function CaseNotesPanel({
               className={`${inputClass} font-mono`}
               value={entityValue}
               onChange={(e) => setEntityValue(e.target.value)}
-              placeholder="Optional entity identifier (e.g. +919876543210 or Cell_104)"
+              placeholder="Optional entity identifier"
             />
             <label className="flex items-center gap-2 text-sm">
               <input

@@ -309,7 +309,15 @@ class TestAuditChainIntact:
     async def create_auditor(self):
         await _create_user("test_auditor", "AuditorPass1!", role="AUDITOR")
 
-    async def test_audit_chain_intact(self, app_client: AsyncClient):
+    async def test_audit_chain_intact(self, app_client: AsyncClient, tmp_path, monkeypatch):
+        from app.config import settings
+        from app.core.report_signing import canonical_json, verify_signature
+
+        monkeypatch.setattr(
+            settings,
+            "REPORT_SIGNING_KEY_PATH",
+            str(tmp_path / "audit-signing.pem"),
+        )
         # Generate some audit events via login
         login_resp = await _login(app_client, "test_auditor", "AuditorPass1!")
         assert login_resp.status_code == 200
@@ -322,6 +330,19 @@ class TestAuditChainIntact:
         body = resp.json()
         assert body["chain_intact"] is True
         assert body["total_entries"] >= 1
+
+        checkpoint_response = await app_client.post(
+            "/api/v1/audit/signed-checkpoint",
+            cookies=cookies,
+        )
+        assert checkpoint_response.status_code == 200
+        checkpoint = checkpoint_response.json()
+        assert checkpoint["checkpoint"]["chain_intact"] is True
+        assert verify_signature(
+            canonical_json(checkpoint["checkpoint"]),
+            checkpoint["signature"],
+            checkpoint["trusted_key_fingerprint_sha256"],
+        )
 
 
 class TestAuditTamperDetection:

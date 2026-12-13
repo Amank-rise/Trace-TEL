@@ -58,17 +58,18 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 COPY backend/app/ ./app/
 COPY backend/scripts/generate_synthetic_case.py ./scripts/generate_synthetic_case.py
 COPY backend/scripts/__init__.py ./scripts/__init__.py
+COPY backend/scripts/docker_entrypoint.py ./scripts/docker_entrypoint.py
 COPY backend/alembic.ini ./backend/alembic.ini
 COPY migrations/ ./migrations/
 COPY backend/data/cell_site_reference_seed.csv ./data/cell_site_reference_seed.csv
 
 # Create data directories expected by the application
-RUN mkdir -p /app/data/vault /app/data/analytical /app/data/reports
+RUN mkdir -p /app/data/vault /app/data/analytical /app/data/reports /app/data/keys
 
 # Non-root user for security
 RUN useradd --create-home --shell /bin/bash tracetel \
     && chown -R tracetel:tracetel /app
-USER tracetel
+USER root
 
 EXPOSE 8000
 
@@ -76,4 +77,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=5 \
     CMD curl -f http://localhost:8000/api/v1/health || exit 1
 
-CMD ["/bin/sh", "-c", "python -m alembic -c /app/backend/alembic.ini upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1"]
+CMD ["python", "/app/scripts/docker_entrypoint.py"]

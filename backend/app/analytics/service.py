@@ -113,6 +113,26 @@ def _source_ref(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _identifier_matches(query: str, *values: Any) -> bool:
+    """Match E.164, 0-prefixed, raw, partial, IMEI, IP, and cell identifiers."""
+    text = str(query).strip().lower()
+    if not text:
+        return False
+    digits = "".join(character for character in text if character.isdigit())
+    for value in values:
+        candidate = _optional_str(value)
+        if not candidate:
+            continue
+        if text in candidate.lower():
+            return True
+        candidate_digits = "".join(character for character in candidate if character.isdigit())
+        if len(digits) >= 3 and (
+            candidate_digits.endswith(digits) or digits in candidate_digits
+        ):
+            return True
+    return False
+
+
 def build_imei_tracker(
     datasets: dict[str, pl.DataFrame],
     evidence_files: list[dict[str, Any]],
@@ -367,6 +387,125 @@ def build_case_summary(
     return summary
 
 
+def top_case_entities(
+    datasets: dict[str, pl.DataFrame],
+    limit: int = 5,
+) -> dict[str, list[str]]:
+    """Return the most frequently observed valid subscriber and cell IDs."""
+    subscribers: Counter[str] = Counter()
+    cells: Counter[str] = Counter()
+
+    for dataset_type, subscriber_fields, cell_fields in (
+        ("CDR", ("a_party_norm", "b_party_norm"), ("first_cell_id_norm", "last_cell_id_norm")),
+        ("IPDR", ("subscriber_id_norm",), ("cell_id_norm",)),
+        ("TOWER", ("subscriber_id_norm",), ("cell_id_norm",)),
+    ):
+        frame = datasets.get(dataset_type)
+        if frame is None or frame.is_empty():
+            continue
+        for row in frame.iter_rows(named=True):
+            flags = _row_flags(row)
+            if "DUPLICATE_ROW" in flags:
+                continue
+            if "INVALID_MSISDN" not in flags:
+                for field in subscriber_fields:
+                    value = _optional_str(row.get(field))
+                    if value:
+                        subscribers[value] += 1
+            if "MALFORMED_CELL_ID" not in flags:
+                for field in cell_fields:
+                    value = _optional_str(row.get(field))
+                    if value:
+                        cells[value] += 1
+
+    def ranked(counts: Counter[str]) -> list[str]:
+        return [
+            identifier
+            for identifier, _count in sorted(
+                counts.items(), key=lambda item: (-item[1], item[0])
+            )[:limit]
+        ]
+
+    return {"subscribers": ranked(subscribers), "cells": ranked(cells)}
+
+
+def suggest_case_entities(
+    datasets: dict[str, pl.DataFrame],
+    query: str,
+    limit: int = 12,
+) -> list[dict[str, str]]:
+    """Return case-scoped entity suggestions for phone, IMEI, IP, and cell inputs."""
+    query_text = query.strip()
+    if not query_text:
+        return []
+
+    digit_query = "".join(character for character in query_text if character.isdigit())
+    text_query = query_text.lower()
+    suggestions: dict[tuple[str, str], int] = {}
+
+    for dataset_type, frame in datasets.items():
+        if frame is None or frame.is_empty():
+            continue
+        for row in frame.iter_rows(named=True):
+            if "DUPLICATE_ROW" in _row_flags(row):
+                continue
+
+            if dataset_type == "CDR":
+                candidate_fields = (
+                    ("SUBSCRIBER", "a_party_norm"),
+                    ("SUBSCRIBER", "b_party_norm"),
+                    ("IMEI", "imei_norm"),
+                    ("IMSI", "imsi_norm"),
+                    ("CELL", "first_cell_id_norm"),
+                    ("CELL", "last_cell_id_norm"),
+                )
+            elif dataset_type == "IPDR":
+                candidate_fields = (
+                    ("SUBSCRIBER", "subscriber_id_norm"),
+                    ("IMEI", "imei_norm"),
+                    ("IMSI", "imsi_norm"),
+                    ("IP", "src_ip"),
+                    ("IP", "dst_ip"),
+                    ("CELL", "cell_id_norm"),
+                )
+            else:
+                candidate_fields = (
+                    ("SUBSCRIBER", "subscriber_id_norm"),
+                    ("IMEI", "imei_norm"),
+                    ("IMSI", "imsi_norm"),
+                    ("CELL", "cell_id_norm"),
+                )
+
+            for kind, field in candidate_fields:
+                value = _optional_str(row.get(field))
+                if not value:
+                    continue
+                lower_value = value.lower()
+                matched = text_query in lower_value
+                if kind == "SUBSCRIBER":
+                    value_digits = "".join(character for character in value if character.isdigit())
+                    if digit_query and len(digit_query) >= 3:
+                        matched = value_digits.endswith(digit_query) or digit_query in value_digits
+                elif kind in {"IMEI", "IMSI", "CELL"}:
+                    value_digits = "".join(character for character in value if character.isdigit())
+                    if digit_query and len(digit_query) >= 3:
+                        matched = matched or (
+                            value_digits.endswith(digit_query)
+                            or digit_query in value_digits
+                        )
+                if matched:
+                    suggestions[(kind, value)] = suggestions.get((kind, value), 0) + 1
+
+    ranked = sorted(
+        suggestions.items(),
+        key=lambda item: (-item[1], item[0][0], item[0][1]),
+    )
+    return [
+        {"kind": kind, "value": value}
+        for (kind, value), _count in ranked[:limit]
+    ]
+
+
 def build_timeline(
     datasets: dict[str, pl.DataFrame],
     subscriber_id: str,
@@ -378,12 +517,14 @@ def build_timeline(
     for row in datasets["CDR"].iter_rows(named=True):
         a_party = row.get("a_party_norm")
         b_party = row.get("b_party_norm")
-        if subscriber_id not in (a_party, b_party):
+        if not _identifier_matches(subscriber_id, a_party, b_party, row.get("imei_norm"), row.get("imsi_norm")):
             continue
         event_time = _parse_utc(row.get("start_time_utc"))
         if not _in_time_range(event_time, start_utc, end_utc):
             continue
-        other_party = b_party if subscriber_id == a_party else a_party
+        other_party = b_party if subscriber_id in (a_party, b_party) and subscriber_id == a_party else a_party
+        if subscriber_id not in (a_party, b_party):
+            other_party = b_party or a_party
         cell_ids = [
             value
             for value in (row.get("first_cell_id_norm"), row.get("last_cell_id_norm"))
@@ -407,7 +548,15 @@ def build_timeline(
         )
 
     for row in datasets["IPDR"].iter_rows(named=True):
-        if row.get("subscriber_id_norm") != subscriber_id:
+        if not _identifier_matches(
+            subscriber_id,
+            row.get("subscriber_id_norm"),
+            row.get("imei_norm"),
+            row.get("imsi_norm"),
+            row.get("src_ip"),
+            row.get("dst_ip"),
+            row.get("cell_id_norm"),
+        ):
             continue
         event_time = _parse_utc(row.get("session_start_utc"))
         if not _in_time_range(event_time, start_utc, end_utc):
@@ -433,7 +582,13 @@ def build_timeline(
         )
 
     for row in datasets["TOWER"].iter_rows(named=True):
-        if row.get("subscriber_id_norm") != subscriber_id:
+        if not _identifier_matches(
+            subscriber_id,
+            row.get("subscriber_id_norm"),
+            row.get("imei_norm"),
+            row.get("imsi_norm"),
+            row.get("cell_id_norm"),
+        ):
             continue
         event_time = _parse_utc(row.get("event_time_utc"))
         if not _in_time_range(event_time, start_utc, end_utc):

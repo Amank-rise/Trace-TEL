@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { GitCompareArrows, Loader2, RadioTower, Smartphone, Users } from 'lucide-react';
-import { apiClient, errorMessage, type CompareSubscribersResult } from '../lib/api';
+import { apiClient, errorMessage, type CompareSubscribersResult, type TopEntitiesResult } from '../lib/api';
 import {
   cardClass,
   dangerAlertClass,
@@ -13,10 +13,17 @@ import {
 } from '../lib/ui';
 
 export function CompareSubscribersPanel({ caseId }: { caseId: string }) {
-  const [input, setInput] = useState('+919876543210, +919988776655, +919871234567');
+  const [input, setInput] = useState('');
+  const [suggestions, setSuggestions] = useState<TopEntitiesResult>({ subscribers: [], cells: [] });
   const [result, setResult] = useState<CompareSubscribersResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    apiClient.get<TopEntitiesResult>(`/cases/${caseId}/analytics/top-entities`)
+      .then(({ data }) => setSuggestions(data))
+      .catch((requestError: unknown) => setError(errorMessage(requestError)));
+  }, [caseId]);
 
   async function runCompare(event: FormEvent) {
     event.preventDefault();
@@ -47,7 +54,7 @@ export function CompareSubscribersPanel({ caseId }: { caseId: string }) {
             required
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="+919876543210, +919988776655"
+            placeholder="Subscriber IDs separated by commas"
           />
         </label>
         <button className={primaryButton} disabled={loading}>
@@ -57,9 +64,10 @@ export function CompareSubscribersPanel({ caseId }: { caseId: string }) {
         <button
           type="button"
           className={secondaryButton}
-          onClick={() => setInput('+919876543210, +919988776655, +919871234567')}
+          onClick={() => setInput(suggestions.subscribers.slice(0, 5).join(', '))}
+          disabled={suggestions.subscribers.length < 2}
         >
-          Demo pair
+          Use top case subscribers
         </button>
       </form>
 

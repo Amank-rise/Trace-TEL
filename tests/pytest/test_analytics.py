@@ -15,10 +15,79 @@ from app.analytics.service import (
     build_trajectory,
     compare_subscribers,
     generate_candidate_findings,
+    suggest_case_entities,
+    top_case_entities,
     top_contacts,
     top_ipdr_destinations,
     tower_observations,
 )
+
+
+def test_top_case_entities_are_ranked_from_case_rows():
+    datasets = {
+        "CDR": pl.DataFrame(
+            [
+                {"a_party_norm": "SUB-A", "b_party_norm": "SUB-B", "first_cell_id_norm": "404-11-1234-1", "last_cell_id_norm": None, "validation_flags": []},
+                {"a_party_norm": "SUB-A", "b_party_norm": "SUB-C", "first_cell_id_norm": "404-11-1234-1", "last_cell_id_norm": None, "validation_flags": []},
+                {"a_party_norm": "DECOY", "b_party_norm": "SUB-C", "first_cell_id_norm": "BAD", "last_cell_id_norm": None, "validation_flags": ["DUPLICATE_ROW"]},
+            ]
+        ),
+        "IPDR": pl.DataFrame(
+            [
+                {"subscriber_id_norm": "SUB-B", "cell_id_norm": None, "validation_flags": ["INVALID_MSISDN"]},
+            ]
+        ),
+        "TOWER": pl.DataFrame(
+            [
+                {"subscriber_id_norm": "SUB-A", "cell_id_norm": "404-11-1234-2", "validation_flags": []},
+            ]
+        ),
+    }
+
+    assert top_case_entities(datasets) == {
+        "subscribers": ["SUB-A", "SUB-B", "SUB-C"],
+        "cells": ["404-11-1234-1", "404-11-1234-2"],
+    }
+
+
+def test_entity_suggestions_match_partial_formatted_and_unseen_entities():
+    datasets = {
+        "CDR": pl.DataFrame(
+            [
+                {
+                    "a_party_norm": "+919876543210",
+                    "b_party_norm": "09876543210",
+                    "imei_norm": "356938035643809",
+                    "imsi_norm": None,
+                    "first_cell_id_norm": "404-11-1234-56789",
+                    "last_cell_id_norm": None,
+                    "validation_flags": [],
+                }
+            ]
+        ),
+        "IPDR": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "+919876543210",
+                    "imei_norm": None,
+                    "imsi_norm": None,
+                    "src_ip": "2409:40e4:2010:66d6::1",
+                    "dst_ip": "8.8.8.8",
+                    "cell_id_norm": "404-11-1234-56789",
+                    "validation_flags": [],
+                }
+            ]
+        ),
+        "TOWER": pl.DataFrame(),
+    }
+
+    phone_matches = suggest_case_entities(datasets, "543210")
+    ip_matches = suggest_case_entities(datasets, "2409:40")
+    imei_matches = suggest_case_entities(datasets, "643809")
+
+    assert {"kind": "SUBSCRIBER", "value": "+919876543210"} in phone_matches
+    assert {"kind": "IP", "value": "2409:40e4:2010:66d6::1"} in ip_matches
+    assert {"kind": "IMEI", "value": "356938035643809"} in imei_matches
 
 
 def test_summary_aggregates_quality_metrics_per_dataset():

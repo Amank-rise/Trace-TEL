@@ -6,6 +6,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 import uuid
+import zipfile
 from typing import AsyncGenerator
 from unittest.mock import patch
 
@@ -32,6 +33,7 @@ from app.reports.service import (
     build_report_manifest,
     write_report_atomic,
 )
+from app.core.report_signing import sign_bytes, verify_signature
 
 _engine = create_async_engine("sqlite+aiosqlite:///:memory:")
 _session_factory = async_sessionmaker(
@@ -65,6 +67,7 @@ async def _report_test_db() -> AsyncGenerator[AsyncSession, None]:
 @pytest_asyncio.fixture
 async def report_client():
     from app.api.v1 import reports as reports_api
+    from app.api.v1 import cases as cases_api
     from app.db.session import get_db
     from app.main import app
 
@@ -136,13 +139,14 @@ def _report_inputs():
     return case, evidence, finding, manifest
 
 
-def test_xlsx_escapes_formula_cells_and_includes_traceability_manifest():
+def test_xlsx_escapes_formula_cells_and_includes_traceability_manifest(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "REPORT_SIGNING_KEY_PATH", str(tmp_path / "signing.pem"))
     _, evidence, _, manifest = _report_inputs()
 
     content = _render_xlsx(manifest)
     workbook = load_workbook(BytesIO(content), read_only=True, data_only=False)
 
-    assert workbook.sheetnames == ["Summary", "Evidence", "Findings", "Manifest"]
+    assert workbook.sheetnames == ["Summary", "Evidence", "Section 63 Certificate", "Findings", "Manifest"]
     assert workbook["Evidence"]["D2"].value == evidence.sha256_hash
     assert workbook["Findings"]["E2"].value.startswith("'=")
     manifest_rows = list(workbook["Manifest"].iter_rows(values_only=True))
@@ -150,10 +154,15 @@ def test_xlsx_escapes_formula_cells_and_includes_traceability_manifest():
         row[4] for row in manifest_rows[1:] if row[0] == "evidence"
     )
     assert evidence.sha256_hash in evidence_manifest
+    assert "DRAFT_REQUIRES_HUMAN_REVIEW" in str(
+        workbook["Section 63 Certificate"]["B2"].value
+    )
+    assert manifest["digital_signature"]["algorithm"] == "Ed25519"
     workbook.close()
 
 
-def test_pdf_html_escapes_untrusted_case_text_and_prints_limitations():
+def test_pdf_html_escapes_untrusted_case_text_and_prints_limitations(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "REPORT_SIGNING_KEY_PATH", str(tmp_path / "signing.pem"))
     _, _, _, manifest = _report_inputs()
 
     rendered = _render_pdf_html(manifest)
@@ -161,10 +170,14 @@ def test_pdf_html_escapes_untrusted_case_text_and_prints_limitations():
     assert "<script>" not in rendered
     assert "&lt;script&gt;" in rendered
     assert all(limitation in rendered for limitation in REPORT_LIMITATIONS)
+    assert "Section 63(4)" in rendered
+    assert "SHA-512" in rendered
+    assert "prototype" not in rendered.lower()
 
 
 def test_report_write_is_atomic_and_returns_the_content_digest(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "REPORT_PATH", str(tmp_path))
+    monkeypatch.setattr(settings, "REPORT_SIGNING_KEY_PATH", str(tmp_path / "keys" / "signing.pem"))
     report_id = uuid.uuid4()
     case_id = uuid.uuid4()
     content = b"report contents"
@@ -178,16 +191,43 @@ def test_report_write_is_atomic_and_returns_the_content_digest(tmp_path, monkeyp
         write_report_atomic(report_id, case_id, "PDF", b"replacement")
 
 
+def test_ed25519_signature_rejects_modified_payload_and_untrusted_key(tmp_path, monkeypatch):
+    key_path = tmp_path / "trusted.pem"
+    monkeypatch.setattr(settings, "REPORT_SIGNING_KEY_PATH", str(key_path))
+    payload = b"sealed report bytes"
+    signature = sign_bytes(payload)
+
+    assert verify_signature(
+        payload,
+        signature,
+        signature["key_fingerprint_sha256"],
+    )
+    assert not verify_signature(
+        payload + b" altered",
+        signature,
+        signature["key_fingerprint_sha256"],
+    )
+    assert not verify_signature(payload, signature, "0" * 64)
+
+
 @pytest.mark.asyncio
 async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
     report_client: AsyncClient,
     tmp_path,
     monkeypatch,
 ):
+    from app.api.v1 import cases as cases_api
+    from app.api.v1 import auth as auth_api
     from app.api.v1 import reports as reports_api
     from app.core.security import hash_password
 
     monkeypatch.setattr(settings, "REPORT_PATH", str(tmp_path))
+    monkeypatch.setattr(
+        settings,
+        "REPORT_SIGNING_KEY_PATH",
+        str(tmp_path / "keys" / "signing.pem"),
+    )
+    monkeypatch.setattr(reports_api, "read_vault_bytes", lambda *_: b"original evidence")
     monkeypatch.setattr(
         reports_api,
         "build_report_bytes",
@@ -195,6 +235,7 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
     )
     owner_id = uuid.uuid4()
     outsider_id = uuid.uuid4()
+    auditor_id = uuid.uuid4()
     owner = User(
         user_id=owner_id,
         username=f"report_owner_{uuid.uuid4().hex[:8]}",
@@ -211,8 +252,26 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
         is_active=True,
         failed_attempts=0,
     )
+    auditor = User(
+        user_id=auditor_id,
+        username=f"report_auditor_{uuid.uuid4().hex[:8]}",
+        password_hash=hash_password("ReportPassword789!"),
+        role="AUDITOR",
+        is_active=True,
+        failed_attempts=0,
+    )
+    supervisor = User(
+        user_id=uuid.uuid4(),
+        username=f"report_supervisor_{uuid.uuid4().hex[:8]}",
+        password_hash=hash_password("ReportPassword987!"),
+        role="SUPERVISOR",
+        is_active=True,
+        failed_attempts=0,
+    )
+    monkeypatch.setattr(cases_api, "read_vault_bytes", lambda *_: b"original evidence")
+    monkeypatch.setattr(auth_api, "check_rate_limit", lambda *args, **kwargs: True)
     async with _session_factory() as session:
-        session.add_all([owner, outsider])
+        session.add_all([owner, outsider, auditor, supervisor])
         await session.flush()
         case = Case(
             case_number=f"RPT-{uuid.uuid4().hex[:8]}",
@@ -227,6 +286,13 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
                 case_id=case.case_id,
                 user_id=owner.user_id,
                 case_role="LEAD",
+            )
+        )
+        session.add(
+            CaseMember(
+                case_id=case.case_id,
+                user_id=auditor.user_id,
+                case_role="VIEWER",
             )
         )
         other_case = Case(
@@ -260,7 +326,7 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
             case_id=case.case_id,
             original_filename="owner-cell-sites.csv",
             file_size_bytes=10,
-            sha256_hash="1" * 64,
+            sha256_hash=sha256(b"original evidence").hexdigest(),
             vault_storage_path=str(tmp_path / "owner-cell-sites.csv"),
             dataset_type="CELL_SITE",
             uploaded_by=owner.user_id,
@@ -301,6 +367,7 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
         case_id = case.case_id
         owner_username = owner.username
         outsider_username = outsider.username
+        auditor_username = auditor.username
 
     response = await report_client.post(
         "/api/v1/auth/login",
@@ -323,6 +390,77 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
     assert generated.status_code == 201, generated.text
     report = generated.json()
     assert "storage_path" not in report
+    assert report["manifest_json"]["section_63_certificate_draft"]["evidence_digests"][0]["sha512"]
+    assert report["manifest_json"]["digital_signature"]["algorithm"] == "Ed25519"
+    assert report["manifest_json"]["artifact_signature"]["algorithm"] == "Ed25519"
+    verified = await report_client.get(
+        f"/api/v1/cases/{case_id}/reports/{report['report_id']}/verify-signature"
+    )
+    assert verified.status_code == 200
+    assert verified.json()["verified"] is True
+    supervisor_login = await report_client.post(
+        "/api/v1/auth/login",
+        json={"username": supervisor.username, "password": "ReportPassword987!"},
+    )
+    assert supervisor_login.status_code == 200
+    backup = await report_client.post(
+        f"/api/v1/cases/{case_id}/backup",
+        json={"password": "A-long-backup-password-123!"},
+    )
+    assert backup.status_code == 200
+    assert backup.headers["content-type"] == "application/vnd.trace-tel.encrypted-backup"
+    magic = b"TRACE-TEL-BACKUP-1"
+    assert backup.content.startswith(magic)
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+
+    salt_start = len(magic)
+    salt = backup.content[salt_start : salt_start + 16]
+    nonce_start = salt_start + len(salt)
+    nonce = backup.content[nonce_start : nonce_start + 12]
+    ciphertext = backup.content[nonce_start + len(nonce) :]
+    backup_key = Scrypt(salt=salt, length=32, n=2**15, r=8, p=1).derive(
+        b"A-long-backup-password-123!"
+    )
+    plaintext = AESGCM(backup_key).decrypt(nonce, ciphertext, magic)
+    with zipfile.ZipFile(BytesIO(plaintext)) as archive:
+        names = archive.namelist()
+        evidence_name = next(name for name in names if name.startswith("evidence/"))
+        assert archive.read(evidence_name) == b"original evidence"
+        assert "metadata/case.json" in names
+        assert "audit/case-audit-slice.json" in names
+    sidecar = await report_client.get(
+        f"/api/v1/cases/{case_id}/reports/{report['report_id']}/signature"
+    )
+    assert sidecar.status_code == 200
+    auditor_login = await report_client.post(
+        "/api/v1/auth/login",
+        json={"username": auditor_username, "password": "ReportPassword789!"},
+    )
+    assert auditor_login.status_code == 200
+    uploaded_verification = await report_client.post(
+        "/api/v1/audit/verify-report",
+        files={
+            "report_file": ("report.pdf", b"controlled test report", "application/pdf"),
+            "signature_file": ("report.sig.json", sidecar.content, "application/json"),
+        },
+    )
+    assert uploaded_verification.status_code == 200
+    assert uploaded_verification.json()["verified"] is True
+    tampered_upload = await report_client.post(
+        "/api/v1/audit/verify-report",
+        files={
+            "report_file": ("report.pdf", b"altered report", "application/pdf"),
+            "signature_file": ("report.sig.json", sidecar.content, "application/json"),
+        },
+    )
+    assert tampered_upload.status_code == 200
+    assert tampered_upload.json()["verified"] is False
+    owner_login = await report_client.post(
+        "/api/v1/auth/login",
+        json={"username": owner_username, "password": "ReportPassword123!"},
+    )
+    assert owner_login.status_code == 200
 
     listed = await report_client.get(f"/api/v1/cases/{case_id}/reports")
     assert listed.status_code == 200
@@ -369,3 +507,8 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
     tampered = await report_client.get(report["download_url"])
     assert tampered.status_code == 500
     assert tampered.json()["detail"] == "Report artifact integrity verification failed."
+    tampered_verification = await report_client.get(
+        f"/api/v1/cases/{case_id}/reports/{report['report_id']}/verify-signature"
+    )
+    assert tampered_verification.status_code == 200
+    assert tampered_verification.json()["verified"] is False

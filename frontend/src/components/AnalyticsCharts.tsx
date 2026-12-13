@@ -245,7 +245,7 @@ export function AnalyticsCharts({
             Subscriber (optional — blank = whole case)
             <input
               className={`${inputClass} mt-1 font-mono`}
-              placeholder="+919876543210"
+              placeholder="Subscriber identifier"
               value={subscriber}
               onChange={(e) => setSubscriber(e.target.value)}
             />

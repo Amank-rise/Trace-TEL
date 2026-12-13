@@ -56,17 +56,22 @@ import {
   type CorrelationFinding,
   type DemoGenerateResult,
   type EvidenceFile,
+  type EntitySuggestion,
+  type EntitySuggestionResult,
   type FindingsPage,
   type MappingPreview,
   type ParserTemplate,
   type QualityReport,
   type ReportRecord,
+  type ReportSignatureVerification,
   type TimelineResult,
+  type TopEntitiesResult,
   type TopContactsResult,
   type TopIPDRDestinationsResult,
   type TowerObservationsResult,
   type UserProfile,
 } from './lib/api';
+import { EvidenceRowInspector } from './components/EvidenceRowInspector';
 import {
   cardClass,
   compactSecondaryButton,
@@ -120,12 +125,6 @@ const DATASET_BADGE: Record<string, string> = {
   TOWER: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
   CELL_SITE: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
 };
-
-const QUICK_TEST_ENTITIES = [
-  { label: 'Suspect A', value: '+919876543210' },
-  { label: 'Burner SIM', value: '+919988776655' },
-  { label: 'Accomplice', value: '+919871234567' },
-];
 
 function Message({ children, kind = 'error' }: { children: ReactNode; kind?: 'error' | 'info' }) {
   return (
@@ -537,9 +536,29 @@ function TopCommandBar({
   const location = useLocation();
   const navigate = useNavigate();
   const [quickQuery, setQuickQuery] = useState('');
+  const [quickSuggestions, setQuickSuggestions] = useState<EntitySuggestion[]>([]);
   const [showMfaModal, setShowMfaModal] = useState(false);
   const caseMatch = location.pathname.match(/^\/cases\/([^/]+)$/);
   const activeCaseId = caseMatch ? caseMatch[1] : null;
+
+  useEffect(() => {
+    if (!activeCaseId || quickQuery.trim().length < 2) {
+      setQuickSuggestions([]);
+      return;
+    }
+    const timeout = window.setTimeout(async () => {
+      try {
+        const { data } = await apiClient.get<EntitySuggestionResult>(
+          `/cases/${activeCaseId}/entities/suggest`,
+          { params: { q: quickQuery.trim(), limit: 8 } },
+        );
+        setQuickSuggestions(data.items);
+      } catch {
+        setQuickSuggestions([]);
+      }
+    }, 180);
+    return () => window.clearTimeout(timeout);
+  }, [activeCaseId, quickQuery]);
 
   function jumpToSubscriber(event: FormEvent) {
     event.preventDefault();
@@ -568,10 +587,18 @@ function TopCommandBar({
                   id="quick-subscriber-search"
                   name="quick_subscriber_search"
                   className="w-44 xl:w-64 rounded-lg border border-slate-300/90 bg-white/90 py-1.5 pl-8 pr-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#030712] dark:text-slate-100"
-                  placeholder="Jump to number (+919876543210)…"
+                  placeholder="Jump to subscriber…"
                   value={quickQuery}
                   onChange={(e) => setQuickQuery(e.target.value)}
+                  list="trace-entity-suggestions"
                 />
+                <datalist id="trace-entity-suggestions">
+                  {quickSuggestions.map((item) => (
+                    <option key={`${item.kind}-${item.value}`} value={item.value}>
+                      {item.kind}
+                    </option>
+                  ))}
+                </datalist>
               </div>
               <button className={`${compactSecondaryButton} whitespace-nowrap`} disabled={!quickQuery.trim()}>
                 Trace
@@ -1155,12 +1182,12 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
                 <>Drag &amp; drop a CSV or Excel file here, or <span className="text-cyan-600 underline dark:text-cyan-400">browse</span></>
               )}
             </div>
-            <div className="mt-1 text-xs text-slate-500">Supports .csv, .tsv, .txt, .xlsx, .xls</div>
+            <div className="mt-1 text-xs text-slate-500">Supports .csv, .tsv, .txt, .xlsx, .xls, .zip</div>
             <input
               className="sr-only"
               name="evidence_file"
               type="file"
-              accept=".csv,.tsv,.txt,.xlsx,.xls"
+              accept=".csv,.tsv,.txt,.xlsx,.xls,.zip"
               required={!pickedFile}
               onChange={(e) => setPickedFile(e.target.files?.[0] || null)}
             />
@@ -1368,6 +1395,7 @@ function AnalyticsPanel({
   initialSubscriber?: string;
 }) {
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
+  const [suggestions, setSuggestions] = useState<TopEntitiesResult>({ subscribers: [], cells: [] });
   const [subscriber, setSubscriber] = useState(initialSubscriber);
   const [cellId, setCellId] = useState('');
   const [startTime, setStartTime] = useState('');
@@ -1386,6 +1414,9 @@ function AnalyticsPanel({
   useEffect(() => {
     apiClient.get<AnalyticsSummary>(`/cases/${caseId}/analytics/summary`)
       .then(({ data }) => setSummary(data))
+      .catch((requestError: unknown) => setError(errorMessage(requestError)));
+    apiClient.get<TopEntitiesResult>(`/cases/${caseId}/analytics/top-entities`)
+      .then(({ data }) => setSuggestions(data))
       .catch((requestError: unknown) => setError(errorMessage(requestError)));
   }, [caseId]);
 
@@ -1571,11 +1602,11 @@ function AnalyticsPanel({
         <form onSubmit={runAnalysis} className={`${cardClass} space-y-3`}>
           <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
             <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Subscriber identifier {view === 'tower' ? '(optional if cell ID supplied)' : ''}
-              <input className={`${inputClass} mt-1 font-mono`} required={view !== 'tower'} maxLength={50} placeholder="+919876543210" value={subscriber} onChange={(event) => { setSubscriber(event.target.value); clearResults(); }} />
+              <input className={`${inputClass} mt-1 font-mono`} required={view !== 'tower'} maxLength={50} placeholder="Subscriber identifier" value={subscriber} onChange={(event) => { setSubscriber(event.target.value); clearResults(); }} />
             </label>
             {view === 'tower' && (
               <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Cell ID (optional)
-                <input className={`${inputClass} mt-1 font-mono`} maxLength={100} placeholder="Cell_104" value={cellId} onChange={(event) => { setCellId(event.target.value); clearResults(); }} />
+                <input className={`${inputClass} mt-1 font-mono`} maxLength={100} placeholder="Cell identifier" value={cellId} onChange={(event) => { setCellId(event.target.value); clearResults(); }} />
               </label>
             )}
             <TimeRangeInputs
@@ -1597,21 +1628,22 @@ function AnalyticsPanel({
           </div>
           <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 pt-2.5 text-xs dark:border-slate-800">
             <span className="text-slate-500">Quick fill:</span>
-            {QUICK_TEST_ENTITIES.map((item) => (
+            {suggestions.subscribers.map((item) => (
               <button
-                key={item.value}
+                key={item}
                 type="button"
                 className={compactSecondaryButton}
-                onClick={() => { setSubscriber(item.value); clearResults(); }}
+                onClick={() => { setSubscriber(item); clearResults(); }}
               >
-                {item.label} ({item.value})
+                {item}
               </button>
             ))}
             {view === 'tower' && (
-              <>
-                <button type="button" className={compactSecondaryButton} onClick={() => { setCellId('Cell_104'); clearResults(); }}>Cell_104</button>
-                <button type="button" className={compactSecondaryButton} onClick={() => { setCellId('Cell_201'); clearResults(); }}>Cell_201</button>
-              </>
+              suggestions.cells.map((item) => (
+                <button key={item} type="button" className={compactSecondaryButton} onClick={() => { setCellId(item); clearResults(); }}>
+                  {item}
+                </button>
+              ))
             )}
           </div>
         </form>
@@ -1636,7 +1668,7 @@ function AnalyticsPanel({
                   <td className="px-3 py-2">{item.timestamp_utc || 'Invalid timestamp'}</td>
                   <td className="px-3 py-2"><span className={`rounded-full px-2 py-0.5 font-mono text-xs font-semibold ${DATASET_BADGE[item.dataset_type] || ''}`}>{item.dataset_type}</span></td>
                   <td className="px-3 py-2 font-mono">{item.counterparty || '—'}</td><td className="px-3 py-2 font-mono text-xs">{item.cell_ids.join(', ') || '—'}</td>
-                  <td className="px-3 py-2">{item.event_type}</td><td className="px-3 py-2 font-mono text-xs text-slate-500">{item.source_ref.file_id?.slice(0, 8)}…:{item.source_ref.source_row_num}</td>
+                  <td className="px-3 py-2">{item.event_type}</td><td className="px-3 py-2"><EvidenceRowInspector caseId={caseId} fileId={item.source_ref.file_id} rowNum={item.source_ref.source_row_num} /></td>
                   <td className="px-3 py-2 text-xs">{item.validation_flags.join(', ') || '—'}</td>
                 </tr>
               ))}</tbody>
@@ -1663,7 +1695,7 @@ function AnalyticsPanel({
                 <tr key={item.contact} className={tableBodyRowClass}>
                   <td className="px-3 py-2.5 font-mono font-semibold">{item.contact}</td><td className="px-3 py-2.5">{item.record_count}</td><td className="px-3 py-2.5">{item.total_duration_sec}</td>
                   <td className="px-3 py-2.5">{item.first_seen_utc || '—'}</td><td className="px-3 py-2.5">{item.last_seen_utc || '—'}</td>
-                  <td className="px-3 py-2.5"><details><summary className="cursor-pointer text-cyan-600 dark:text-cyan-400">{item.source_ref_count} references</summary><pre className="mt-1 max-w-md overflow-auto rounded bg-slate-50 p-2 text-xs dark:bg-slate-950">{JSON.stringify(item.source_refs, null, 2)}</pre></details></td>
+                  <td className="px-3 py-2.5"><details><summary className="cursor-pointer text-cyan-600 dark:text-cyan-400">{item.source_ref_count} source rows</summary><div className="mt-2 space-y-2">{item.source_refs.map((ref, index) => <div key={`${ref.file_id}-${ref.source_row_num}-${index}`} className="rounded border border-slate-200 p-2 dark:border-slate-700"><span className="mb-1 block font-mono text-[11px]">File {ref.file_id?.slice(0, 12) ?? '—'} • Row #{ref.source_row_num ?? '—'}</span><EvidenceRowInspector caseId={caseId} fileId={ref.file_id} rowNum={ref.source_row_num} /></div>)}</div></details></td>
                 </tr>
               ))}</tbody>
             </table>
@@ -1690,7 +1722,7 @@ function AnalyticsPanel({
                 <tr key={`${item.destination_ip}-${item.destination_port}-${item.protocol}-${index}`} className={tableBodyRowClass}>
                   <td className="px-3 py-2.5 font-mono font-semibold">{item.destination_ip}</td><td className="px-3 py-2.5">{item.destination_port ?? '—'}</td>
                   <td className="px-3 py-2.5">{item.protocol || '—'}</td><td className="px-3 py-2.5">{item.session_count}</td><td className="px-3 py-2.5">{item.total_bytes}</td>
-                  <td className="px-3 py-2.5"><details><summary className="cursor-pointer text-cyan-600 dark:text-cyan-400">{item.source_ref_count} references</summary><pre className="mt-1 max-w-md overflow-auto rounded bg-slate-50 p-2 text-xs dark:bg-slate-950">{JSON.stringify(item.source_refs, null, 2)}</pre></details></td>
+                  <td className="px-3 py-2.5"><details><summary className="cursor-pointer text-cyan-600 dark:text-cyan-400">{item.source_ref_count} source rows</summary><div className="mt-2 space-y-2">{item.source_refs.map((ref, refIndex) => <div key={`${ref.file_id}-${ref.source_row_num}-${refIndex}`} className="rounded border border-slate-200 p-2 dark:border-slate-700"><span className="mb-1 block font-mono text-[11px]">File {ref.file_id?.slice(0, 12) ?? '—'} • Row #{ref.source_row_num ?? '—'}</span><EvidenceRowInspector caseId={caseId} fileId={ref.file_id} rowNum={ref.source_row_num} /></div>)}</div></details></td>
                 </tr>
               ))}</tbody>
             </table>
@@ -1717,7 +1749,7 @@ function AnalyticsPanel({
                 <tr key={`${item.source_ref.file_id}-${item.source_ref.source_row_num}-${index}`} className={tableBodyRowClass}>
                   <td className="px-3 py-2">{item.timestamp_utc || 'Invalid timestamp'}</td><td className="px-3 py-2 font-mono">{item.subscriber_id || '—'}</td>
                   <td className="px-3 py-2 font-mono">{item.cell_id || '—'}</td><td className="px-3 py-2">{item.event_type || '—'}</td><td className="px-3 py-2">{item.sector || '—'}</td>
-                  <td className="px-3 py-2 font-mono text-xs text-slate-500">{item.source_ref.file_id?.slice(0, 8)}…:{item.source_ref.source_row_num}</td><td className="px-3 py-2 text-xs">{item.validation_flags.join(', ') || '—'}</td>
+                  <td className="px-3 py-2"><EvidenceRowInspector caseId={caseId} fileId={item.source_ref.file_id} rowNum={item.source_ref.source_row_num} /></td><td className="px-3 py-2 text-xs">{item.validation_flags.join(', ') || '—'}</td>
                   <td className="px-3 py-2 text-xs text-slate-500">{item.interpretation}</td>
                 </tr>
               ))}</tbody>
@@ -1858,7 +1890,7 @@ function FindingsPanel({ caseId, canReview }: { caseId: string; canReview: boole
         ) : (
           <div className="space-y-3">
             {filtered.map((finding) => (
-              <FindingCard key={finding.finding_id} finding={finding} canReview={canReview} onReview={review} />
+              <FindingCard key={finding.finding_id} caseId={caseId} finding={finding} canReview={canReview} onReview={review} />
             ))}
           </div>
         )}
@@ -1868,14 +1900,28 @@ function FindingsPanel({ caseId, canReview }: { caseId: string; canReview: boole
 }
 
 function FindingCard({
+  caseId,
   finding,
   canReview,
   onReview,
 }: {
+  caseId: string;
   finding: CorrelationFinding;
   canReview: boolean;
   onReview: (id: string, status: string) => Promise<void>;
 }) {
+  const rawEvidence = finding.source_refs_json?.evidence;
+  const sourceRefs = Array.isArray(rawEvidence)
+    ? rawEvidence.filter((item): item is { file_id: string; source_row_num: number } =>
+        Boolean(
+          item
+          && typeof item === 'object'
+          && 'file_id' in item
+          && typeof item.file_id === 'string'
+          && 'source_row_num' in item
+          && typeof item.source_row_num === 'number',
+        ))
+    : [];
   return (
     <article className={subCardClass}>
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1907,7 +1953,17 @@ function FindingCard({
       <details className="mt-3 text-xs">
         <summary className="cursor-pointer font-medium text-cyan-600 dark:text-cyan-400">Source references &amp; forensic caveat</summary>
         <p className="my-2 text-slate-600 dark:text-slate-300">{finding.confidence_note}</p>
-        <pre className="overflow-auto rounded-lg bg-slate-100 p-2.5 dark:bg-slate-900">{JSON.stringify(finding.source_refs_json, null, 2)}</pre>
+        <div className="flex flex-wrap gap-2">
+          {sourceRefs.map((ref, index) => (
+            <div key={`${ref.file_id}-${ref.source_row_num}-${index}`} className="rounded-lg border border-slate-200 bg-slate-50 p-2 dark:border-slate-700 dark:bg-slate-950">
+              <span className="mb-1 block font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                File {ref.file_id.slice(0, 12)} • Row #{ref.source_row_num}
+              </span>
+              <EvidenceRowInspector caseId={caseId} fileId={ref.file_id} rowNum={ref.source_row_num} />
+            </div>
+          ))}
+          {sourceRefs.length === 0 && <span className="text-slate-500">No source rows recorded.</span>}
+        </div>
       </details>
       {canReview && (
         <div className="mt-3 flex flex-wrap gap-2">
@@ -1926,6 +1982,7 @@ function ReportsPanel({ caseId, canGenerate }: { caseId: string; canGenerate: bo
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [signatureResult, setSignatureResult] = useState<ReportSignatureVerification | null>(null);
 
   async function reload() {
     try {
@@ -1962,6 +2019,39 @@ function ReportsPanel({ caseId, canGenerate }: { caseId: string; canGenerate: bo
       const anchor = document.createElement('a');
       anchor.href = objectUrl;
       anchor.download = `trace-tel-${caseId}-${reportId}.${type.toLowerCase()}`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(objectUrl);
+    } catch (requestError) {
+      setError(errorMessage(requestError));
+    }
+  }
+
+  async function verifySignature(reportId: string) {
+    setError('');
+    setSignatureResult(null);
+    try {
+      const { data } = await apiClient.get<ReportSignatureVerification>(
+        `/cases/${caseId}/reports/${reportId}/verify-signature`,
+      );
+      setSignatureResult(data);
+    } catch (requestError) {
+      setError(errorMessage(requestError));
+    }
+  }
+
+  async function downloadSignature(reportId: string) {
+    setError('');
+    try {
+      const { data } = await apiClient.get<Blob>(
+        `/cases/${caseId}/reports/${reportId}/signature`,
+        { responseType: 'blob' },
+      );
+      const objectUrl = URL.createObjectURL(data);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = `trace-tel-${reportId}.sig.json`;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
@@ -2019,11 +2109,26 @@ function ReportsPanel({ caseId, canGenerate }: { caseId: string; canGenerate: bo
                   </p>
                   <p className="mt-1 break-all font-mono text-xs text-slate-500">{report.report_sha256 || 'No artifact hash available'}</p>
                 </div>
-                <button className={compactSecondaryButton} disabled={!report.report_sha256} onClick={() => void download(report.report_id, report.report_type)}>
-                  <Download className="h-3.5 w-3.5" /> Download &amp; verify
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button className={compactSecondaryButton} disabled={!report.report_sha256} onClick={() => void download(report.report_id, report.report_type)}>
+                    <Download className="h-3.5 w-3.5" /> Download
+                  </button>
+                  <button className={compactSecondaryButton} disabled={!report.manifest_json?.digital_signature} onClick={() => void verifySignature(report.report_id)}>
+                    <ShieldCheck className="h-3.5 w-3.5" /> Verify signature
+                  </button>
+                  <button className={compactSecondaryButton} disabled={!report.manifest_json?.artifact_signature} onClick={() => void downloadSignature(report.report_id)}>
+                    <Download className="h-3.5 w-3.5" /> .sig.json
+                  </button>
+                </div>
               </article>
             ))}
+          </div>
+        )}
+        {signatureResult && (
+          <div className={`mt-3 rounded-lg border p-3 text-xs ${signatureResult.verified ? infoAlertClass : dangerAlertClass}`}>
+            <p className="font-semibold">{signatureResult.verified ? 'Ed25519 signature verified' : 'Signature verification failed'}</p>
+            <p className="mt-1 break-all">Key fingerprint: {signatureResult.key_fingerprint_sha256 || 'Unavailable'}</p>
+            <p className="break-all">Artifact SHA-256: {signatureResult.report_sha256}</p>
           </div>
         )}
       </div>
@@ -2095,7 +2200,7 @@ export default function App() {
           </Routes>
         </main>
         <footer className="border-t border-slate-200/80 bg-white/70 px-4 py-3 text-center text-xs text-slate-500 backdrop-blur dark:border-slate-800/80 dark:bg-[#050b16]/70">
-          TRACE-TEL Air-Gapped Forensic Workstation · Analytical output is investigative decision support; verify against original evidence.
+          TRACE-TEL Enterprise Forensic Suite · Analytical output is decision support; verify against original evidence.
         </footer>
       </div>
     </div>

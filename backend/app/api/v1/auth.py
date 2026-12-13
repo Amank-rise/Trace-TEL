@@ -199,6 +199,31 @@ async def login(
         await _fail("Invalid username or password.")
 
     mfa_record = get_mfa_record(user.user_id)
+    if (
+        settings.REQUIRE_MFA_FOR_PRIVILEGED_ROLES
+        and user.role in {"ADMIN", "SUPERVISOR"}
+        and not (mfa_record and mfa_record.get("enabled"))
+    ):
+        await log_event(
+            db=db,
+            action_type="LOGIN_MFA_ENROLLMENT_REQUIRED",
+            outcome="DENIED",
+            actor_id=user.user_id,
+            actor_username=user.username,
+            actor_role=user.role,
+            client_ip=client_ip,
+            target_resource="/api/v1/auth/login",
+            context={},
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "MFA enrollment is required for this account. An administrator must "
+                "temporarily disable the enforcement setting, enroll the account, "
+                "and then re-enable enforcement."
+            ),
+        )
     if mfa_record and mfa_record.get("enabled"):
         if not body.totp_code:
             await log_event(

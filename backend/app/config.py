@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     MASK_PII_FOR_VIEWERS: bool = True
     STRICT_ADMIN_CASE_ISOLATION: bool = False
     REQUIRE_SUPERVISOR_EXPORT: bool = False
+    REQUIRE_MFA_FOR_PRIVILEGED_ROLES: bool = False
 
     @field_validator("DATABASE_URL")
     @classmethod
@@ -80,6 +81,8 @@ class Settings(BaseSettings):
     VAULT_PATH: str = "./data/vault"
     DUCKDB_PATH: str = "./data/analytical"
     REPORT_PATH: str = "./data/reports"
+    REPORT_SIGNING_KEY_PATH: str = "./data/keys/report-signing-ed25519.pem"
+    REPORT_SIGNING_TRUSTED_FINGERPRINT: str | None = None
 
     # ------------------------------------------------------------------ #
     # Application metadata

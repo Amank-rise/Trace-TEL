@@ -48,6 +48,8 @@ frontend/.vite/
 backend/data/vault/
 backend/data/analytical/
 backend/data/reports/
+backend/data/keys/
+data/keys/
 backend/data/synthetic/
 data/synthetic/
 *.parquet

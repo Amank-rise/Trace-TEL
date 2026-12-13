@@ -5,10 +5,12 @@ import hashlib
 import html
 import json
 import os
+import platform
 from pathlib import Path
 import uuid
 from typing import Any
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -16,14 +18,15 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from app.analytics.service import build_case_summary
 from app.config import settings
 from app.core.crypto import decrypt_at_rest, encrypt_at_rest
+from app.core.report_signing import sign_manifest
 from app.db.models import Case, CorrelationFinding, EvidenceFile
 
 REPORT_LIMITATIONS = [
-    "TRACE-TEL is a prototype and is not certified as court-admissible.",
     "Analytical results are observations or investigative leads for qualified human review, not proof.",
     "Tower records indicate recorded cell associations and do not establish exact device coordinates.",
     "IP addresses and network endpoints may be shared or translated; attribution requires independent records.",
     "Retain and independently verify the original evidence files and chain-of-custody records.",
+    "This generated certificate template requires review, completion, and signature by the responsible persons; it is not legal advice or a determination of statutory compliance.",
 ]
 
 
@@ -35,8 +38,10 @@ def build_report_manifest(
     generated_at: datetime,
     app_version: str,
     generated_by_username: str | None = None,
+    evidence_sha512: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    return {
+    generated_ist = generated_at.astimezone(ZoneInfo("Asia/Kolkata"))
+    manifest = {
         "report_schema": "TRACE-TEL-REPORT-1",
         "case": {
             "case_id": str(case.case_id),
@@ -54,6 +59,7 @@ def build_report_manifest(
                 "file_id": str(item.file_id),
                 "original_filename": item.original_filename,
                 "sha256_hash": item.sha256_hash,
+                "sha512_hash": (evidence_sha512 or {}).get(str(item.file_id)),
                 "dataset_type": item.dataset_type,
                 "file_size_bytes": item.file_size_bytes,
                 "uploaded_at": item.uploaded_at.isoformat(),
@@ -65,6 +71,43 @@ def build_report_manifest(
             }
             for item in sorted(evidence_files, key=lambda record: str(record.file_id))
         ],
+        "section_63_certificate_draft": {
+            "title": "Bharatiya Sakshya Adhiniyam, 2023 — Section 63(4) Electronic Evidence Certificate (Draft)",
+            "case_number": case.case_number,
+            "system_hostname": platform.node(),
+            "operating_system": platform.platform(),
+            "application_version": app_version,
+            "generated_at_utc": generated_at.isoformat(),
+            "generated_at_ist": generated_ist.isoformat(),
+            "evidence_digests": [
+                {
+                    "filename": item.original_filename,
+                    "sha256": item.sha256_hash,
+                    "sha512": (evidence_sha512 or {}).get(str(item.file_id)),
+                }
+                for item in sorted(evidence_files, key=lambda record: str(record.file_id))
+            ],
+            "declaration_template": (
+                "Draft for completion by the responsible person(s): identify the electronic record, "
+                "the manner of production, the device/system involved, and the applicable statutory "
+                "conditions. Verify the current prescribed form and requirements with authorized legal counsel."
+            ),
+            "investigating_officer_signature": {
+                "name": "",
+                "designation": "",
+                "signature": "",
+                "date": "",
+                "place": "",
+            },
+            "system_expert_signature": {
+                "name": "",
+                "qualification": "",
+                "signature": "",
+                "date": "",
+                "place": "",
+            },
+            "completion_status": "DRAFT_REQUIRES_HUMAN_REVIEW",
+        },
         "analytics_summary": build_case_summary(evidence_files),
         "correlation_findings": [
             {
@@ -85,6 +128,8 @@ def build_report_manifest(
         ],
         "limitations": REPORT_LIMITATIONS,
     }
+    manifest["digital_signature"] = sign_manifest(manifest)
+    return manifest
 
 
 def build_report_bytes(
@@ -144,6 +189,7 @@ def _render_pdf_html(manifest: dict[str, Any]) -> str:
         f"<td>{html.escape(item['original_filename'])}</td>"
         f"<td>{html.escape(item['dataset_type'] or 'UNKNOWN')}</td>"
         f"<td>{html.escape(item['sha256_hash'])}</td>"
+        f"<td>{html.escape(item.get('sha512_hash') or 'Unavailable')}</td>"
         f"<td>{item['total_rows'] if item['total_rows'] is not None else 'Not processed'}</td>"
         "</tr>"
         for item in manifest["evidence_files"]
@@ -158,13 +204,23 @@ def _render_pdf_html(manifest: dict[str, Any]) -> str:
         f"<td>{html.escape(item['analyst_status'])}</td>"
         f"<td>{html.escape(item['analyst_note'] or '')}</td>"
         f"<td>{html.escape(item['reviewed_by'] or '')}<br>{html.escape(item['reviewed_at'] or '')}</td>"
-        f"<td>{html.escape(json.dumps(item['source_refs'], ensure_ascii=False))}</td>"
+        f"<td>{html.escape(_source_reference_text(item['source_refs']))}</td>"
         "</tr>"
         for item in manifest["correlation_findings"]
     )
     limitation_items = "".join(
         f"<li>{html.escape(item)}</li>" for item in manifest["limitations"]
     )
+    certificate = manifest["section_63_certificate_draft"]
+    certificate_rows = "".join(
+        "<tr>"
+        f"<td>{html.escape(item['filename'])}</td>"
+        f"<td>{html.escape(item.get('sha256') or 'Unavailable')}</td>"
+        f"<td>{html.escape(item.get('sha512') or 'Unavailable')}</td>"
+        "</tr>"
+        for item in certificate["evidence_digests"]
+    )
+    signature = manifest["digital_signature"]
     return f"""<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><style>
@@ -178,27 +234,61 @@ th {{ background: #e8eef5; }}
 small {{ color: #4b5563; }}
 </style></head>
 <body>
-<h1>TRACE-TEL Case Report</h1>
+<h1>TRACE-TEL Enterprise Forensic Suite • v{html.escape(manifest['app_version'])}</h1>
 <p><b>Case:</b> {html.escape(case['case_number'])} — {html.escape(case['title'])}<br>
 <b>Case ID:</b> {html.escape(case['case_id'])}<br>
 <b>Generated (UTC):</b> {html.escape(manifest['generated_at_utc'])}<br>
 <b>Generated by:</b> {html.escape(str(manifest.get('generated_by_username') or manifest['generated_by']))}<br>
 <b>Report schema:</b> {html.escape(manifest['report_schema'])}</p>
-<p class="notice">Prototype decision-support output. This report is not proof or an autonomous conclusion.</p>
+<p class="notice">Decision-support output. Findings require qualified human review and independent corroboration.</p>
 <h2>Record summary</h2>
 <p>Evidence files: {summary['evidence_files']}; rows: {summary['quality_totals']['rows']};
 valid rows: {summary['quality_totals']['valid_rows']};
 duplicate rows: {summary['quality_totals']['duplicate_rows']};
 rows with validation errors: {summary['quality_totals']['error_rows']}.</p>
 <h2>Evidence manifest</h2>
-<table><thead><tr><th>File ID</th><th>Original name</th><th>Dataset</th><th>SHA-256</th><th>Rows</th></tr></thead>
+<table><thead><tr><th>File ID</th><th>Original name</th><th>Dataset</th><th>SHA-256</th><th>SHA-512</th><th>Rows</th></tr></thead>
 <tbody>{evidence_rows}</tbody></table>
+<h2>{html.escape(certificate['title'])}</h2>
+<p><b>Certificate status:</b> DRAFT — requires completion and authorized review.<br>
+<b>System hostname:</b> {html.escape(certificate['system_hostname'])}<br>
+<b>Operating system:</b> {html.escape(certificate['operating_system'])}<br>
+<b>Application version:</b> {html.escape(certificate['application_version'])}<br>
+<b>Generation time (UTC):</b> {html.escape(certificate['generated_at_utc'])}<br>
+<b>Generation time (IST):</b> {html.escape(certificate['generated_at_ist'])}</p>
+<p>{html.escape(certificate['declaration_template'])}</p>
+<table><thead><tr><th>Evidence file</th><th>SHA-256</th><th>SHA-512</th></tr></thead>
+<tbody>{certificate_rows}</tbody></table>
+<p><b>Investigating Officer — name/designation/signature/date/place:</b> ______________________________</p>
+<p><b>System / Forensic Expert — name/qualification/signature/date/place:</b> ______________________________</p>
 <h2>Correlation leads ({len(manifest['correlation_findings'])})</h2>
 <table><thead><tr><th>Finding ID</th><th>Rule</th><th>Rule description / confidence</th><th>Primary</th><th>Secondary</th><th>Review status</th><th>Analyst note</th><th>Reviewer / time</th><th>Source references</th></tr></thead>
 <tbody>{finding_rows}</tbody></table>
 <h2>Limitations and cautions</h2><ul>{limitation_items}</ul>
-<p><small>Application version: {html.escape(manifest['app_version'])}. The report artifact SHA-256 is recorded in the system report manifest.</small></p>
+<p><small>Ed25519 manifest signature key fingerprint (SHA-256): {html.escape(signature['key_fingerprint_sha256'])}<br>
+Signed manifest digest: {html.escape(signature['payload_sha256'])}<br>
+Application version: {html.escape(manifest['app_version'])}. Verify the detached artifact signature through the report verification endpoint.</small></p>
 </body></html>"""
+
+
+def _source_reference_text(value: Any) -> str:
+    references: list[str] = []
+
+    def collect(item: Any) -> None:
+        if isinstance(item, dict):
+            file_id = item.get("file_id")
+            row_num = item.get("source_row_num", item.get("row"))
+            if file_id is not None and row_num is not None:
+                references.append(f"File {str(file_id)[:12]} • Row #{row_num}")
+            else:
+                for child in item.values():
+                    collect(child)
+        elif isinstance(item, list):
+            for child in item:
+                collect(child)
+
+    collect(value)
+    return "; ".join(dict.fromkeys(references)) or "No source references"
 
 
 def _safe_spreadsheet_value(value: Any) -> Any:
@@ -214,7 +304,7 @@ def _render_xlsx(manifest: dict[str, Any]) -> bytes:
     summary_sheet = workbook.active
     summary_sheet.title = "Summary"
     summary = manifest["analytics_summary"]
-    summary_sheet.append(["TRACE-TEL Case Report"])
+    summary_sheet.append([f"TRACE-TEL Enterprise Forensic Suite • v{manifest['app_version']}"])
     summary_sheet.append(["Report schema", manifest["report_schema"]])
     summary_sheet.append(["Case number", _safe_spreadsheet_value(manifest["case"]["case_number"])])
     summary_sheet.append(["Case title", _safe_spreadsheet_value(manifest["case"]["title"])])
@@ -229,6 +319,12 @@ def _render_xlsx(manifest: dict[str, Any]) -> bytes:
         ]
     )
     summary_sheet.append(["Application version", manifest["app_version"]])
+    summary_sheet.append(
+        [
+            "Ed25519 manifest signing key fingerprint",
+            manifest["digital_signature"]["key_fingerprint_sha256"],
+        ]
+    )
     summary_sheet.append(["Evidence files", summary["evidence_files"]])
     for key, value in summary["quality_totals"].items():
         summary_sheet.append([key.replace("_", " ").title(), value])
@@ -242,6 +338,7 @@ def _render_xlsx(manifest: dict[str, Any]) -> bytes:
         "original_filename",
         "dataset_type",
         "sha256_hash",
+        "sha512_hash",
         "file_size_bytes",
         "uploaded_at",
         "parser_version",
@@ -254,6 +351,29 @@ def _render_xlsx(manifest: dict[str, Any]) -> bytes:
     for item in manifest["evidence_files"]:
         evidence_sheet.append(
             [_safe_spreadsheet_value(item.get(key)) for key in evidence_headers]
+        )
+
+    certificate = manifest["section_63_certificate_draft"]
+    certificate_sheet = workbook.create_sheet("Section 63 Certificate")
+    certificate_sheet.append([certificate["title"]])
+    certificate_sheet.append(["Status", certificate["completion_status"]])
+    certificate_sheet.append(["Case number", certificate["case_number"]])
+    certificate_sheet.append(["System hostname", certificate["system_hostname"]])
+    certificate_sheet.append(["Operating system", certificate["operating_system"]])
+    certificate_sheet.append(["Application version", certificate["application_version"]])
+    certificate_sheet.append(["Generated UTC", certificate["generated_at_utc"]])
+    certificate_sheet.append(["Generated IST", certificate["generated_at_ist"]])
+    certificate_sheet.append(["Declaration template", certificate["declaration_template"]])
+    certificate_sheet.append(["Investigating Officer — name/designation/signature/date/place", ""])
+    certificate_sheet.append(["System / Forensic Expert — name/qualification/signature/date/place", ""])
+    certificate_sheet.append(["Evidence filename", "SHA-256", "SHA-512"])
+    for item in certificate["evidence_digests"]:
+        certificate_sheet.append(
+            [
+                _safe_spreadsheet_value(item["filename"]),
+                item.get("sha256") or "",
+                item.get("sha512") or "",
+            ]
         )
 
     finding_sheet = workbook.create_sheet("Findings")

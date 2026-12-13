@@ -23,6 +23,7 @@ import io
 import json
 import os
 import tempfile
+import zipfile
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -68,6 +69,31 @@ class TestFileValidator:
 
         content, sha256, file_type = await validate_and_hash_upload(mock_file)
         assert file_type == "xlsx"
+
+    @pytest.mark.asyncio
+    async def test_zip_archive_extracts_supported_evidence_member(self):
+        from app.ingestion.file_validator import (
+            extract_first_supported_zip_entry,
+            validate_and_hash_upload,
+        )
+        from unittest.mock import AsyncMock, MagicMock
+
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
+            zipped.writestr("nested/export.tsv", "msisdn\tduration\n9876543210\t30\n")
+            zipped.writestr("../ignored.txt", "ignored")
+        mock_file = MagicMock()
+        mock_file.filename = "evidence.zip"
+        mock_file.read = AsyncMock(return_value=archive.getvalue())
+
+        content, digest, file_type = await validate_and_hash_upload(mock_file)
+        extracted, extracted_type, member_name = extract_first_supported_zip_entry(content)
+
+        assert file_type == "zip"
+        assert digest == hashlib.sha256(archive.getvalue()).hexdigest()
+        assert extracted_type == "csv"
+        assert member_name == "nested/export.tsv"
+        assert extracted.startswith(b"msisdn")
 
     @pytest.mark.asyncio
     async def test_malformed_xlsx_container_rejected(self):
@@ -174,6 +200,25 @@ class TestPreambleDetector:
         idx, delimiter = detect_header_row(csv_content)
         assert delimiter == "|"
 
+    @pytest.mark.parametrize("delimiter", [",", "|", "\t", ";"])
+    def test_preamble_does_not_hide_delimiter_for_short_files(self, delimiter):
+        from app.ingestion.preamble_detector import detect_header_row
+
+        preamble = "".join(f"Operator metadata row {index}\n" for index in range(8))
+        header = delimiter.join(
+            ["MSISDN", "Calling Number", "Called Number", "Start Time", "Duration"]
+        )
+        content = (
+            preamble
+            + header
+            + "\n"
+            + delimiter.join(["9876543210", "9876543210", "8765432109", "01/01/2024 10:00:00", "30"])
+            + "\n"
+        ).encode()
+
+        index, detected = detect_header_row(content)
+        assert (index, detected) == (8, delimiter)
+
     def test_xlsx_header_detected_after_metadata_rows(self):
         from openpyxl import Workbook
         from app.ingestion.preamble_detector import detect_header_row
@@ -209,6 +254,17 @@ class TestFuzzyMapper:
         assert mappings[0].canonical_field == "a_party_norm"
         assert mappings[0].confidence == 1.0
         assert mappings[0].match_method == "normalized_exact"
+
+    def test_split_call_time_does_not_make_duration_header_ambiguous(self):
+        from app.ingestion.fuzzy_mapper import map_columns
+
+        mappings = map_columns(
+            ["Calling Number", "Called Number", "Call Date", "Call Time", "Duration Seconds"],
+            "CDR",
+        )
+        by_source = {mapping.source_col: mapping for mapping in mappings}
+        assert by_source["Duration Seconds"].canonical_field == "duration_sec"
+        assert by_source["Call Time"].canonical_field is None
 
     def test_renamed_columns_high_confidence(self):
         """Renamed columns similar to known aliases should map with >= 0.85 recall."""
@@ -373,6 +429,11 @@ class TestMSISDNNormalisation:
             assert result == "+919876543210", f"Failed for input: {raw!r}, got {result!r}"
             assert valid is True
 
+    def test_spaces_and_hyphens_normalise_without_losing_mobile_digits(self):
+        from app.ingestion.normaliser import normalise_msisdn
+
+        assert normalise_msisdn(" +91 98765-43210 ") == ("+919876543210", True)
+
     def test_invalid_msisdn_returns_cleaned_with_flag(self):
         from app.ingestion.normaliser import normalise_msisdn
 
@@ -425,6 +486,24 @@ class TestTimestampNormalisation:
         assert flags == []
         assert dt is not None
         assert dt.year == 2024
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "15/06/2024 22:09:48",
+            "15-06-2024 22:09:48",
+            "2024-06-15",
+            "2024-06-15T22:09:48+05:30",
+            "1718489388",
+            "1718489388000",
+        ],
+    )
+    def test_mixed_operator_timestamp_formats_parse(self, value):
+        from app.ingestion.normaliser import normalise_timestamp
+
+        parsed, _format_name, flags = normalise_timestamp(value)
+        assert parsed is not None
+        assert flags == []
 
     def test_invalid_timestamp_returns_flag(self):
         from app.ingestion.normaliser import normalise_timestamp
@@ -489,6 +568,14 @@ class TestCellIDNormalisation:
 
         result, valid = normalise_cell_id("")
         assert valid is False
+
+    @pytest.mark.parametrize("value", ["404-11-1234-56789", "404031120100104", "0x1AF20", "Sector A-3"])
+    def test_cgi_numeric_hex_and_alphanumeric_cell_ids_are_retained(self, value):
+        from app.ingestion.normaliser import normalise_cell_id
+
+        result, valid = normalise_cell_id(value)
+        assert result == value.upper().replace(" ", "_")
+        assert valid is True
 
 
 class TestDurationAndNetworkNormalisation:
@@ -603,6 +690,26 @@ class TestDurationAndNetworkNormalisation:
         assert normalized["src_port"][0] == 3478
         assert normalized["dst_port"][0] == 443
         assert quality["flag_counts"].get(FLAG_INVALID_IP_ADDRESS, 0) == 0
+        assert quality["flag_counts"].get(FLAG_INVALID_NUMERIC, 0) == 0
+
+    def test_ipv6_ipdr_with_missing_ports_does_not_add_numeric_errors(self):
+        from app.ingestion.fuzzy_mapper import map_columns
+        from app.ingestion.normaliser import FLAG_INVALID_NUMERIC, normalise_dataframe
+
+        df = pl.DataFrame([{
+            "subscriber_id": "9876543210",
+            "source_ip": "2409:40e4:2010:66d6::1",
+            "destination_ip": "2001:4860:4860::8888",
+            "source_port": None,
+            "destination_port": "",
+            "session_start": "2024-06-15T22:10:30Z",
+        }])
+        normalized, quality = normalise_dataframe(
+            df, map_columns(df.columns, "IPDR"), "IPDR", "missing-ipdr-ports"
+        )
+
+        assert normalized["src_port"][0] is None
+        assert normalized["dst_port"][0] is None
         assert quality["flag_counts"].get(FLAG_INVALID_NUMERIC, 0) == 0
 
 

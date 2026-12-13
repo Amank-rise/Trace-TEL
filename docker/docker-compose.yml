@@ -27,6 +27,8 @@ services:
       - analytical_data:/app/data/analytical
       # Generated report artifacts and manifests
       - report_data:/app/data/reports
+      # Persistent local Ed25519 report signing key
+      - signing_key_data:/app/data/keys
     depends_on:
       postgres:
         condition: service_healthy
@@ -125,6 +127,8 @@ volumes:
   analytical_data:
     driver: local
   report_data:
+    driver: local
+  signing_key_data:
     driver: local
 
 # ----------------------------------------------------------------------------

@@ -13,6 +13,7 @@ import io
 import re
 from typing import Optional
 
+import polars as pl
 from openpyxl import load_workbook
 
 from app.ingestion.file_validator import XLSX_MAGIC
@@ -59,7 +60,7 @@ TELECOM_TOKENS: frozenset[str] = frozenset({
 })
 
 # Maximum lines to scan when searching for the header
-_MAX_SCAN_LINES = 25
+_MAX_SCAN_LINES = 30
 
 
 def detect_header_row(
@@ -75,6 +76,29 @@ def detect_header_row(
 
     ``header_row_index`` is 0-based; pass it to the relevant CSV or XLSX reader.
     """
+    if content[:4] == b"\xD0\xCF\x11\xE0":
+        frame = pl.read_excel(
+            io.BytesIO(content),
+            engine="calamine",
+            has_header=False,
+            infer_schema_length=_MAX_SCAN_LINES,
+            drop_empty_rows=False,
+            drop_empty_cols=False,
+        )
+        best_index = 0
+        best_score = -1
+        for idx, row in enumerate(frame.head(_MAX_SCAN_LINES).iter_rows()):
+            score = sum(
+                1
+                for value in row
+                if value is not None
+                and normalize_token(str(value).strip()) in TELECOM_TOKENS
+            )
+            if score > best_score:
+                best_index = idx
+                best_score = score
+        return best_index, ","
+
     if content[:4] == XLSX_MAGIC:
         workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
         try:
@@ -105,18 +129,25 @@ def detect_header_row(
     if not lines:
         return 0, ","
 
-    detected_delimiter = delimiter or detect_delimiter(lines)
+    if delimiter is not None:
+        return _best_header_for_delimiter(lines, delimiter), delimiter
 
-    best_index = 0
-    best_score = -1
+    best_candidate: tuple[int, int, int, str] | None = None
+    for candidate in (",", "|", "\t", ";"):
+        for idx, line in enumerate(lines):
+            score = _score_line(line, candidate)
+            try:
+                cell_count = len(next(csv.reader(io.StringIO(line), delimiter=candidate), []))
+            except csv.Error:
+                cell_count = len(line.split(candidate))
+            result = (score, cell_count, -idx, candidate)
+            if best_candidate is None or result > best_candidate:
+                best_candidate = result
 
-    for idx, line in enumerate(lines):
-        score = _score_line(line, detected_delimiter)
-        if score > best_score:
-            best_score = score
-            best_index = idx
-
-    return best_index, detected_delimiter
+    if best_candidate is None or best_candidate[0] == 0:
+        detected_delimiter = detect_delimiter(lines)
+        return _best_header_for_delimiter(lines, detected_delimiter), detected_delimiter
+    return -best_candidate[2], best_candidate[3]
 
 
 def detect_delimiter(sample_lines: list[str]) -> str:
@@ -182,3 +213,14 @@ def _score_line(line: str, delimiter: str) -> int:
             score += 1
 
     return score
+
+
+def _best_header_for_delimiter(lines: list[str], delimiter: str) -> int:
+    best_index = 0
+    best_score = -1
+    for idx, line in enumerate(lines):
+        score = _score_line(line, delimiter)
+        if score > best_score:
+            best_score = score
+            best_index = idx
+    return best_index

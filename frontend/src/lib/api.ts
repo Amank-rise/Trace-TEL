@@ -146,6 +146,20 @@ export interface AnalyticsSummary {
   limitations: string[];
 }
 
+export interface TopEntitiesResult {
+  subscribers: string[];
+  cells: string[];
+}
+
+export interface EntitySuggestion {
+  kind: 'SUBSCRIBER' | 'IMEI' | 'IMSI' | 'IP' | 'CELL';
+  value: string;
+}
+
+export interface EntitySuggestionResult {
+  items: EntitySuggestion[];
+}
+
 export interface TimelineEvent {
   dataset_type: 'CDR' | 'IPDR' | 'TOWER';
   timestamp_utc: string | null;
@@ -242,6 +256,15 @@ export interface ReportRecord {
   generated_by: string;
   app_version: string | null;
   generated_at: string;
+}
+
+export interface ReportSignatureVerification {
+  verified: boolean;
+  manifest_signature_valid: boolean;
+  artifact_signature_valid: boolean;
+  algorithm: string;
+  key_fingerprint_sha256: string | null;
+  report_sha256: string;
 }
 
 export interface SourceRef {

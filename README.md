@@ -8,7 +8,7 @@
 
 ## Overview
 
-TRACE-TEL is a forensic decision-support application for authorised analysis of lawfully obtained or synthetic telecom records (CDR, IPDR, Tower Dumps). It is not certified as court-admissible; outputs are observations for qualified human review, not proof or autonomous conclusions. It normalises records, supports explainable analysis, and preserves source traceability in an offline deployment.
+TRACE-TEL is a forensic decision-support application for authorised analysis of lawfully obtained or synthetic telecom records (CDR, IPDR, Tower Dumps). Outputs are observations for qualified human review, not proof or autonomous conclusions; generated certificates are drafts that require completion and review against current legal requirements by the responsible persons. The platform normalises records, supports explainable analysis, and preserves source traceability in an offline deployment.
 
 Uploaded source files are retained in the evidence vault and linked to normalized working data. Header matching uses maintained aliases, not a guarantee that every operator layout is recognized; ambiguous or duplicate mappings must be resolved by an investigator. Optional OpenCelliD CSV imports are marked **ESTIMATED**, retain source metrics and provenance, and return the required CC BY-SA 4.0 attribution. They are community estimates, not verified operator records. OpenCelliD CDMA exports are rejected until SID/NID/BID identifiers are modeled. Review the [OpenCelliD license](https://docs.opencellid.org/docs/attribution) before redistributing any adapted data.
 

@@ -36,7 +36,10 @@ from app.core.rbac import (
 )
 from app.db.models import CellSiteReference, EvidenceFile, ParserTemplate, User
 from app.db.session import get_db
-from app.ingestion.file_validator import validate_and_hash_upload
+from app.ingestion.file_validator import (
+    extract_first_supported_zip_entry,
+    validate_and_hash_upload,
+)
 from app.ingestion.cell_site import normalize_cell_site_rows
 from app.ingestion.fuzzy_mapper import ColumnMapping, canonical_fields, map_columns
 from app.ingestion.normaliser import normalise_dataframe
@@ -150,7 +153,7 @@ def _load_dataframe(
     delimiter: str,
 ) -> pl.DataFrame:
     """Load raw bytes into a Polars DataFrame using the detected parameters."""
-    if file_type == "xlsx":
+    if file_type in ("xlsx", "xls"):
         # calamine engine: safe, no macro execution, no XXE risk
         return pl.read_excel(
             io.BytesIO(content),
@@ -254,16 +257,21 @@ async def upload_evidence(
     content, sha256_hash, file_type = await validate_and_hash_upload(
         file, max_bytes=settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
     )
+    processing_content = content
+    if file_type == "zip":
+        processing_content, file_type, archive_member = extract_first_supported_zip_entry(content)
+    else:
+        archive_member = None
 
     # --- Step 2: Use the selected source template or detect preamble + delimiter ---
     if parser_template is not None:
         header_row_index = parser_template.header_row_index
         delimiter = parser_template.delimiter
     else:
-        header_row_index, delimiter = detect_header_row(content)
+        header_row_index, delimiter = detect_header_row(processing_content)
 
     # --- Step 3: Load into Polars ---
-    df_raw = _load_dataframe(content, file_type, header_row_index, delimiter)
+    df_raw = _load_dataframe(processing_content, file_type, header_row_index, delimiter)
 
     if df_raw.is_empty():
         raise HTTPException(
@@ -521,7 +529,14 @@ async def mapping_preview(
 
     # Read vault file (transparently decrypted if at-rest encryption is active)
     content = read_vault_bytes(ef.vault_storage_path, case_id)
-    file_type = "xlsx" if content[:4] == b"PK\x03\x04" else "csv"
+    if content[:4] == b"PK\x03\x04" and ef.original_filename.lower().endswith(".zip"):
+        content, file_type, _archive_member = extract_first_supported_zip_entry(content)
+    else:
+        file_type = (
+            "xlsx" if content[:4] == b"PK\x03\x04"
+            else "xls" if content[:4] == b"\xD0\xCF\x11\xE0"
+            else "csv"
+        )
     parser_template: ParserTemplate | None = None
     if ef.template_id is not None:
         template_result = await db.execute(
@@ -594,7 +609,14 @@ async def confirm_mapping(
 
     # Read vault file (immutable — never re-written)
     content = read_vault_bytes(ef.vault_storage_path, case_id)
-    file_type = "xlsx" if content[:4] == b"PK\x03\x04" else "csv"
+    if content[:4] == b"PK\x03\x04" and ef.original_filename.lower().endswith(".zip"):
+        content, file_type, _archive_member = extract_first_supported_zip_entry(content)
+    else:
+        file_type = (
+            "xlsx" if content[:4] == b"PK\x03\x04"
+            else "xls" if content[:4] == b"\xD0\xCF\x11\xE0"
+            else "csv"
+        )
     parser_template: ParserTemplate | None = None
     if ef.template_id is not None:
         template_result = await db.execute(
