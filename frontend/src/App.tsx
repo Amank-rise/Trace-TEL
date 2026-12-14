@@ -95,6 +95,7 @@ import { CompareSubscribersPanel } from './components/CompareSubscribersPanel';
 import { MfaSetupModal } from './components/MfaSetupModal';
 import { NetworkGraphPanel } from './components/NetworkGraphPanel';
 import { QualityReportModal } from './components/QualityReportModal';
+import { RawFileViewerModal } from './components/RawFileViewerModal';
 import { ImeiTrackerPanel } from './components/ImeiTrackerPanel';
 import { buildTimeRangeParams, TimeRangeInputs } from './components/TimeRangeInputs';
 import { TowerCommonDumpsPanel } from './components/TowerCommonDumpsPanel';
@@ -968,6 +969,7 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
   const [mappings, setMappings] = useState<ColumnMapping[]>([]);
   const [canonicalFields, setCanonicalFields] = useState<string[]>([]);
   const [quality, setQuality] = useState<QualityReport | null>(null);
+  const [viewingFile, setViewingFile] = useState<EvidenceFile | null>(null);
   const [templateName, setTemplateName] = useState('');
   const [timezone, setTimezone] = useState('');
 
@@ -1272,6 +1274,13 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
                       <td className="max-w-[210px] break-all px-3 py-3 font-mono text-[11px] text-slate-500">{file.sha256_hash}</td>
                       <td className="px-3 py-3">
                         <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            className={compactSecondaryButton}
+                            onClick={() => setViewingFile(file)}
+                          >
+                            <Eye className="h-3.5 w-3.5" /> View File
+                          </button>
                           {file.dataset_type !== 'CELL_SITE' && (
                             <button className={compactSecondaryButton} onClick={() => void loadQuality(file.file_id)}>Quality</button>
                           )}
@@ -1294,6 +1303,14 @@ function EvidencePanel({ caseId, canInvestigate }: { caseId: string; canInvestig
           quality={quality}
           file={files.find((item) => item.file_id === quality.file_id)}
           onClose={() => setQuality(null)}
+        />
+      )}
+
+      {viewingFile && (
+        <RawFileViewerModal
+          caseId={caseId}
+          file={viewingFile}
+          onClose={() => setViewingFile(null)}
         />
       )}
 

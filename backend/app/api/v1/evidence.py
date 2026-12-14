@@ -9,19 +9,24 @@ Routes:
   POST   /api/v1/cases/{case_id}/evidence/{file_id}/confirm-mapping
   GET    /api/v1/cases/{case_id}/evidence/{file_id}/quality-report
   GET    /api/v1/cases/{case_id}/evidence/{file_id}/row/{row_num}
+  GET    /api/v1/cases/{case_id}/evidence/{file_id}/raw-rows
   POST   /api/v1/cases/{case_id}/cell-sites/import
   GET    /api/v1/cases/{case_id}/cell-sites
 """
 from __future__ import annotations
 
+import csv
+import hashlib
 import io
 import json
+import math
 import uuid
+from datetime import date, datetime, time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterator, Optional
 
 import polars as pl
-from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile, File, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -56,6 +61,8 @@ from app.schemas.evidence import (
     MappingPreviewResponse,
     ParserTemplateResponse,
     QualityReportResponse,
+    RawEvidenceRow,
+    RawEvidenceRowsResponse,
 )
 
 router = APIRouter(prefix="/api/v1/cases/{case_id}", tags=["Evidence"])
@@ -176,6 +183,130 @@ def _load_dataframe(
             ignore_errors=True,
             encoding=encoding,
         )
+
+
+def _json_safe_cell(value: Any) -> Any:
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
+def _source_headers(
+    content: bytes,
+    file_type: str,
+    header_row_index: int,
+    delimiter: str,
+) -> list[str]:
+    if file_type == "xlsx":
+        from openpyxl import load_workbook
+
+        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+        try:
+            worksheet = workbook.active
+            row = next(
+                worksheet.iter_rows(
+                    min_row=header_row_index + 1,
+                    max_row=header_row_index + 1,
+                    values_only=True,
+                ),
+                (),
+            )
+            if not row:
+                raise HTTPException(status_code=422, detail="No header row found in evidence file.")
+            return [str(value) if value is not None else "" for value in row]
+        finally:
+            workbook.close()
+
+    if file_type == "xls":
+        frame = _load_dataframe(content, file_type, header_row_index, delimiter)
+        return [str(column) for column in frame.columns]
+
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = content.decode("latin-1")
+    lines = text.splitlines(keepends=True)
+    if header_row_index >= len(lines):
+        raise HTTPException(status_code=422, detail="No header row found in evidence file.")
+    reader = csv.reader(
+        io.StringIO("".join(lines[header_row_index:])),
+        delimiter=delimiter,
+        strict=True,
+    )
+    try:
+        headers = next(reader)
+    except StopIteration as exc:
+        raise HTTPException(status_code=422, detail="No header row found in evidence file.") from exc
+    except csv.Error as exc:
+        raise HTTPException(status_code=422, detail="The evidence header row is malformed.") from exc
+    return headers
+
+
+def _iter_source_rows(
+    content: bytes,
+    file_type: str,
+    header_row_index: int,
+    delimiter: str,
+) -> Iterator[tuple[int, int, list[Any]]]:
+    """Yield physical source line, logical data row, and untouched cell values."""
+    if file_type == "xlsx":
+        from openpyxl import load_workbook
+
+        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+        try:
+            worksheet = workbook.active
+            row_num = 0
+            for line_num, row in enumerate(
+                worksheet.iter_rows(min_row=header_row_index + 2, values_only=True),
+                start=header_row_index + 2,
+            ):
+                values = [_json_safe_cell(value) for value in row]
+                if not any(value is not None and value != "" for value in values):
+                    continue
+                row_num += 1
+                yield line_num, row_num, values
+        finally:
+            workbook.close()
+        return
+
+    if file_type == "xls":
+        frame = _load_dataframe(content, file_type, header_row_index, delimiter)
+        row_num = 0
+        for line_num, row in enumerate(frame.iter_rows(named=False), start=header_row_index + 2):
+            values = [_json_safe_cell(value) for value in row]
+            if not any(value is not None and value != "" for value in values):
+                continue
+            row_num += 1
+            yield line_num, row_num, values
+        return
+
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = content.decode("latin-1")
+    lines = text.splitlines(keepends=True)
+    if header_row_index >= len(lines):
+        raise HTTPException(status_code=422, detail="No header row found in evidence file.")
+    reader = csv.reader(
+        io.StringIO("".join(lines[header_row_index:])),
+        delimiter=delimiter,
+        strict=True,
+    )
+    try:
+        next(reader)
+        row_num = 0
+        previous_end_line = reader.line_num
+        for values in reader:
+            source_line_num = header_row_index + previous_end_line + 1
+            previous_end_line = reader.line_num
+            if not values or not any(value != "" for value in values):
+                continue
+            row_num += 1
+            yield source_line_num, row_num, values
+    except csv.Error as exc:
+        raise HTTPException(status_code=422, detail="The evidence file contains a malformed CSV row.") from exc
 
 
 def _evidence_file_to_response(ef: EvidenceFile) -> EvidenceFileResponse:
@@ -843,6 +974,192 @@ async def get_raw_row(
         if should_mask_pii(current_user.role, case_role):
             return mask_analytics_data(parsed_raw, mask=True)
     return parsed_raw
+
+
+@router.get(
+    "/evidence/{file_id}/raw-rows",
+    response_model=RawEvidenceRowsResponse,
+    summary="View original evidence rows with optional normalized values",
+)
+async def get_raw_evidence_rows(
+    case_id: uuid.UUID,
+    file_id: uuid.UUID,
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=100, ge=1, le=500),
+    search: str | None = Query(default=None, max_length=200),
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> RawEvidenceRowsResponse:
+    result = await db.execute(
+        select(EvidenceFile).where(
+            EvidenceFile.file_id == file_id,
+            EvidenceFile.case_id == case_id,
+        )
+    )
+    evidence_file: EvidenceFile | None = result.scalar_one_or_none()
+    if evidence_file is None:
+        raise HTTPException(status_code=404, detail="Evidence file not found.")
+
+    original_content = read_vault_bytes(evidence_file.vault_storage_path, case_id)
+    if hashlib.sha256(original_content).hexdigest() != evidence_file.sha256_hash:
+        raise HTTPException(
+            status_code=500,
+            detail="Evidence vault integrity verification failed; raw rows were not returned.",
+        )
+
+    content = original_content
+    if content.startswith(b"PK\x03\x04") and evidence_file.original_filename.lower().endswith(".zip"):
+        content, file_type, _archive_member = extract_first_supported_zip_entry(content)
+    elif content.startswith(b"PK\x03\x04"):
+        file_type = "xlsx"
+    elif content.startswith(b"\xD0\xCF\x11\xE0"):
+        file_type = "xls"
+    else:
+        file_type = "csv"
+
+    parser_template: ParserTemplate | None = None
+    if evidence_file.template_id is not None:
+        template_result = await db.execute(
+            select(ParserTemplate).where(
+                ParserTemplate.template_id == evidence_file.template_id
+            )
+        )
+        parser_template = template_result.scalar_one_or_none()
+    if parser_template is None:
+        header_row_index, delimiter = detect_header_row(content)
+    else:
+        header_row_index = parser_template.header_row_index
+        delimiter = parser_template.delimiter
+
+    headers = _source_headers(content, file_type, header_row_index, delimiter)
+    term = (search or "").strip().casefold()
+    start_index = (page - 1) * limit
+    total_rows = 0
+    matched_rows = 0
+    selected: list[tuple[int, int, list[Any]]] = []
+    for source_line_num, source_row_num, values in _iter_source_rows(
+        content,
+        file_type,
+        header_row_index,
+        delimiter,
+    ):
+        total_rows += 1
+        if term and not any(
+            term in str(value).casefold()
+            for value in (*headers, *values)
+            if value is not None
+        ):
+            continue
+        matched_rows += 1
+        if start_index < matched_rows <= start_index + limit:
+            selected.append((source_line_num, source_row_num, values))
+
+    normalized_by_row: dict[int, dict[str, Any]] = {}
+    dataset_type = (evidence_file.dataset_type or "CDR").upper()
+    if selected and dataset_type == "CELL_SITE":
+        source_frame = _load_dataframe(content, file_type, header_row_index, delimiter)
+        normalized_rows, _unmapped = normalize_cell_site_rows(source_frame)
+        normalized_by_row = {
+            index: {
+                key: value
+                for key, value in row.items()
+                if key != "_provided_fields"
+            }
+            for index, row in enumerate(normalized_rows, start=1)
+            if start_index < index <= start_index + limit
+        }
+    elif selected and dataset_type in {"CDR", "IPDR", "TOWER"}:
+        parquet_path = (
+            Path(settings.DUCKDB_PATH)
+            / f"case_{case_id}"
+            / dataset_type.lower()
+            / f"{file_id}.parquet"
+        )
+        if parquet_path.is_file():
+            normalized_frame = read_parquet_file(parquet_path, case_id)
+            if "source_row_num" in normalized_frame.columns:
+                row_numbers = [source_row_num for _, source_row_num, _ in selected]
+                page_frame = normalized_frame.filter(
+                    pl.col("source_row_num").is_in(row_numbers)
+                )
+                internal_columns = {
+                    "file_id",
+                    "raw_row_json",
+                    "source_row_num",
+                }
+                for normalized_row in page_frame.to_dicts():
+                    source_row_num = int(normalized_row["source_row_num"])
+                    normalized_by_row[source_row_num] = {
+                        key: _json_safe_cell(value)
+                        for key, value in normalized_row.items()
+                        if key not in internal_columns
+                    }
+
+    mask_pii = False
+    if settings.MASK_PII_FOR_VIEWERS:
+        case_role = await get_user_case_role(db, current_user, case_id)
+        mask_pii = should_mask_pii(current_user.role, case_role)
+    source_mappings = {
+        mapping.source_col: mapping.canonical_field
+        for mapping in map_columns(headers, dataset_type)
+    }
+    response_rows: list[RawEvidenceRow] = []
+    for source_line_num, source_row_num, values in selected:
+        raw_values = [_json_safe_cell(value) for value in values]
+        normalized_values = normalized_by_row.get(source_row_num)
+        if mask_pii:
+            masked_values: list[Any] = []
+            for index, value in enumerate(raw_values):
+                header = headers[index] if index < len(headers) else f"column_{index + 1}"
+                privacy_key = source_mappings.get(header) or header.lower().replace(" ", "_")
+                masked_values.append(
+                    mask_analytics_data({privacy_key: value}, mask=True)[privacy_key]
+                )
+            raw_values = masked_values
+            if normalized_values is not None:
+                normalized_values = mask_analytics_data(normalized_values, mask=True)
+        response_rows.append(
+            RawEvidenceRow(
+                source_row_num=source_row_num,
+                source_line_num=source_line_num,
+                raw_values=raw_values,
+                normalized_values=normalized_values,
+            )
+        )
+
+    await log_event(
+        db=db,
+        action_type="RAW_EVIDENCE_VIEWED",
+        outcome="SUCCESS",
+        actor_id=current_user.user_id,
+        actor_username=current_user.username,
+        actor_role=current_user.role,
+        client_ip=request.client.host if request.client else None,
+        target_resource=f"/api/v1/cases/{case_id}/evidence/{file_id}/raw-rows",
+        context={
+            "case_id": str(case_id),
+            "file_id": str(file_id),
+            "page": page,
+            "limit": limit,
+            "search_applied": bool(term),
+            "matched_rows": matched_rows,
+            "returned_rows": len(response_rows),
+        },
+    )
+    return RawEvidenceRowsResponse(
+        file_id=file_id,
+        file_name=evidence_file.original_filename,
+        dataset_type=dataset_type,
+        sha256_hash=evidence_file.sha256_hash,
+        headers=headers,
+        total_rows=total_rows,
+        matched_rows=matched_rows,
+        page=page,
+        limit=limit,
+        rows=response_rows,
+    )
 
 
 # ---------------------------------------------------------------------------

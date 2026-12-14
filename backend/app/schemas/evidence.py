@@ -138,6 +138,30 @@ class QualityReportResponse(BaseModel):
     )
 
 
+class RawEvidenceRow(BaseModel):
+    """Unmodified source cells and corresponding normalized fields for one row."""
+
+    source_row_num: int
+    source_line_num: int
+    raw_values: list[Any]
+    normalized_values: dict[str, Any] | None = None
+
+
+class RawEvidenceRowsResponse(BaseModel):
+    """Page of raw rows from the immutable evidence vault."""
+
+    file_id: UUID
+    file_name: str
+    dataset_type: str
+    sha256_hash: str
+    headers: list[str]
+    total_rows: int
+    matched_rows: int
+    page: int
+    limit: int
+    rows: list[RawEvidenceRow]
+
+
 # ---------------------------------------------------------------------------
 # Upload response
 # ---------------------------------------------------------------------------

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import uuid
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
@@ -381,6 +382,195 @@ async def test_pii_masking_export_gate_and_strict_admin_isolation(
     await sec_client.post("/api/v1/auth/login", json={"username": admin_name, "password": "AdminPass!2026"})
     admin_denied = await sec_client.get(f"/api/v1/cases/{case_id}/analytics/findings")
     assert admin_denied.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_raw_evidence_view_pages_exact_rows_and_logs_access(
+    sec_client: AsyncClient, tmp_path, monkeypatch
+):
+    from sqlalchemy import select
+    from openpyxl import Workbook
+
+    from app.db.models import AuditLog, EvidenceFile
+
+    monkeypatch.setattr(settings, "VAULT_PATH", str(tmp_path / "vault"))
+    monkeypatch.setattr(settings, "DUCKDB_PATH", str(tmp_path / "analytical"))
+    monkeypatch.setattr(settings, "ENCRYPT_AT_REST", False)
+    monkeypatch.setattr(settings, "MASK_PII_FOR_VIEWERS", True)
+
+    username = f"raw_viewer_{uuid.uuid4().hex[:8]}"
+    user_id = uuid.uuid4()
+    case_id = uuid.uuid4()
+    cdr_file_id = uuid.uuid4()
+    cell_file_id = uuid.uuid4()
+    tower_file_id = uuid.uuid4()
+    cdr_bytes = (
+        "Operator report\nGenerated for review\n"
+        "Calling Number,Called Number,Duration\n"
+        '+919876543210,"Target\nOne",30\n'
+        "+918765432109,Target Two,00:45\n"
+        "+919888777666,Target One,60\n"
+    ).encode()
+    cell_bytes = (
+        "Reference export\nCell ID,Latitude,Longitude\n"
+        "404-11-1234-56789,28.6139,77.2090\n"
+    ).encode()
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.append(["Tower export"])
+    worksheet.append(["Event Time", "Subscriber ID", "Cell ID"])
+    worksheet.append(["2026-12-14T10:00:00Z", "+919123456789", "404-11-9988-77665"])
+    tower_stream = io.BytesIO()
+    workbook.save(tower_stream)
+    tower_bytes = tower_stream.getvalue()
+    async with _session_factory() as db:
+        user = User(
+            user_id=user_id,
+            username=username,
+            password_hash=hash_password("RawViewPass!2026"),
+            role="INVESTIGATOR",
+            is_active=True,
+            failed_attempts=0,
+        )
+        db.add(user)
+        case = Case(
+            case_id=case_id,
+            case_number=f"RAW-{uuid.uuid4().hex[:8]}",
+            title="Raw source viewer test",
+            status="OPEN",
+            created_by=user_id,
+        )
+        db.add(case)
+        await db.flush()
+        db.add(CaseMember(case_id=case_id, user_id=user_id, case_role="ANALYST"))
+        cdr_file = await write_to_vault(
+            content_bytes=cdr_bytes,
+            sha256_hash=hashlib.sha256(cdr_bytes).hexdigest(),
+            original_filename="operator-cdr.csv",
+            case_id=str(case_id),
+            dataset_type="CDR",
+            uploaded_by=str(user_id),
+            db=db,
+            file_id=cdr_file_id,
+        )
+        cdr_file.total_rows = 3
+        cell_file = await write_to_vault(
+            content_bytes=cell_bytes,
+            sha256_hash=hashlib.sha256(cell_bytes).hexdigest(),
+            original_filename="cell-sites.csv",
+            case_id=str(case_id),
+            dataset_type="CELL_SITE",
+            uploaded_by=str(user_id),
+            db=db,
+            file_id=cell_file_id,
+        )
+        cell_file.total_rows = 1
+        tower_file = await write_to_vault(
+            content_bytes=tower_bytes,
+            sha256_hash=hashlib.sha256(tower_bytes).hexdigest(),
+            original_filename="tower-dump.xlsx",
+            case_id=str(case_id),
+            dataset_type="TOWER",
+            uploaded_by=str(user_id),
+            db=db,
+            file_id=tower_file_id,
+        )
+        tower_file.total_rows = 1
+        write_parquet(
+            pl.DataFrame(
+                {
+                    "source_row_num": [1, 2, 3],
+                    "a_party_norm": ["+919876543210", "+918765432109", "+919888777666"],
+                    "duration_sec": [30, 45, 60],
+                    "raw_row_json": ["{}"] * 3,
+                    "file_id": [str(cdr_file_id)] * 3,
+                }
+            ),
+            str(case_id),
+            "CDR",
+            str(cdr_file_id),
+        )
+        write_parquet(
+            pl.DataFrame(
+                {
+                    "source_row_num": [1],
+                    "subscriber_id_norm": ["+919123456789"],
+                    "cell_id_norm": ["404-11-9988-77665"],
+                    "event_time_utc": ["2026-12-14T10:00:00+00:00"],
+                    "raw_row_json": ["{}"],
+                    "file_id": [str(tower_file_id)],
+                }
+            ),
+            str(case_id),
+            "TOWER",
+            str(tower_file_id),
+        )
+        await db.commit()
+
+    login = await sec_client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": "RawViewPass!2026"},
+    )
+    assert login.status_code == 200
+    cdr_response = await sec_client.get(
+        f"/api/v1/cases/{case_id}/evidence/{cdr_file_id}/raw-rows",
+        params={"page": 2, "limit": 1, "search": "target"},
+    )
+    assert cdr_response.status_code == 200, cdr_response.text
+    cdr_page = cdr_response.json()
+    assert cdr_page["headers"] == ["Calling Number", "Called Number", "Duration"]
+    assert cdr_page["total_rows"] == 3
+    assert cdr_page["matched_rows"] == 3
+    assert cdr_page["rows"] == [
+        {
+            "source_row_num": 2,
+            "source_line_num": 6,
+            "raw_values": ["+918765432109", "Target Two", "00:45"],
+            "normalized_values": {
+                "a_party_norm": "+918765432109",
+                "duration_sec": 45,
+            },
+        }
+    ]
+
+    cell_response = await sec_client.get(
+        f"/api/v1/cases/{case_id}/evidence/{cell_file_id}/raw-rows"
+    )
+    assert cell_response.status_code == 200, cell_response.text
+    cell_row = cell_response.json()["rows"][0]
+    assert cell_row["source_line_num"] == 3
+    assert cell_row["raw_values"] == ["404-11-1234-56789", "28.6139", "77.2090"]
+    assert cell_row["normalized_values"]["cell_id_norm"] == "404-11-1234-56789"
+
+    tower_response = await sec_client.get(
+        f"/api/v1/cases/{case_id}/evidence/{tower_file_id}/raw-rows"
+    )
+    assert tower_response.status_code == 200, tower_response.text
+    tower_page = tower_response.json()
+    assert tower_page["headers"] == ["Event Time", "Subscriber ID", "Cell ID"]
+    assert tower_page["rows"][0]["source_line_num"] == 3
+    assert tower_page["rows"][0]["raw_values"] == [
+        "2026-12-14T10:00:00Z",
+        "+919123456789",
+        "404-11-9988-77665",
+    ]
+    assert tower_page["rows"][0]["normalized_values"]["subscriber_id_norm"] == "+919123456789"
+
+    async with _session_factory() as db:
+        audit_events = (
+            await db.execute(
+                select(AuditLog).where(
+                    AuditLog.action_type == "RAW_EVIDENCE_VIEWED",
+                    AuditLog.actor_id == user_id,
+                )
+            )
+        ).scalars().all()
+    assert len(audit_events) == 3
+    assert {event.context_json["file_id"] for event in audit_events} == {
+        str(cdr_file_id),
+        str(cell_file_id),
+        str(tower_file_id),
+    }
 
 
 @pytest.mark.asyncio

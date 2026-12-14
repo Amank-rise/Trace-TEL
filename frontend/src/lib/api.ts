@@ -119,6 +119,26 @@ export interface QualityReport {
   sample_errors: Record<string, unknown>[];
 }
 
+export interface RawEvidenceRow {
+  source_row_num: number;
+  source_line_num: number;
+  raw_values: unknown[];
+  normalized_values: Record<string, unknown> | null;
+}
+
+export interface RawEvidenceRowsPage {
+  file_id: string;
+  file_name: string;
+  dataset_type: string;
+  sha256_hash: string;
+  headers: string[];
+  total_rows: number;
+  matched_rows: number;
+  page: number;
+  limit: number;
+  rows: RawEvidenceRow[];
+}
+
 export interface CellSiteReference {
   cell_id_norm: string;
   global_cell_id: string | null;
