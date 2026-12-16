@@ -4,8 +4,9 @@ Reads all settings from environment variables / .env file using pydantic-setting
 """
 from pathlib import Path
 from typing import List
+from urllib.parse import urlsplit
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +22,7 @@ class Settings(BaseSettings):
     # Database
     # ------------------------------------------------------------------ #
     DATABASE_URL: str
+    MIGRATION_DATABASE_URL: str | None = None
 
     # ------------------------------------------------------------------ #
     # Security
@@ -57,9 +59,14 @@ class Settings(BaseSettings):
     @field_validator("JWT_SECRET")
     @classmethod
     def jwt_secret_min_length(cls, v: str) -> str:
-        if len(v) < 32 or v.strip().lower().startswith("change_this"):
+        if (
+            len(v) != 64
+            or any(char not in "0123456789abcdefABCDEF" for char in v)
+            or len(set(v.lower())) < 12
+            or v.strip().lower().startswith("change_this")
+        ):
             raise ValueError(
-                "JWT_SECRET must be a non-placeholder secret of at least 32 characters"
+                "JWT_SECRET must be a non-placeholder 64-character hexadecimal secret"
             )
         return v
 
@@ -102,7 +109,31 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     # Upload limits
     # ------------------------------------------------------------------ #
-    MAX_UPLOAD_SIZE_MB: int = 500
+    MAX_UPLOAD_SIZE_MB: int = Field(default=500, ge=1, le=500)
+
+    @field_validator("ALLOWED_ORIGINS")
+    @classmethod
+    def cors_origins_must_be_exact_local_origins(cls, origins: List[str]) -> List[str]:
+        if not origins:
+            raise ValueError("ALLOWED_ORIGINS must contain at least one local origin.")
+        allowed_hosts = {"localhost", "127.0.0.1", "::1"}
+        for origin in origins:
+            parsed = urlsplit(origin)
+            if (
+                origin == "*"
+                or parsed.scheme not in {"http", "https"}
+                or parsed.hostname not in allowed_hosts
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(
+                    "ALLOWED_ORIGINS may contain only exact localhost, 127.0.0.1, "
+                    "or ::1 origins without paths."
+                )
+        return origins
 
 
 # Single global instance — imported by all modules

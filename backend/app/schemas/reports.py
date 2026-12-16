@@ -18,10 +18,11 @@ class ReportResponse(BaseModel):
     report_type: str
     filter_snapshot_json: dict[str, Any] | None
     report_sha256: str | None
-    manifest_json: dict[str, Any] | None
     generated_by: UUID
     app_version: str | None
     generated_at: datetime
+    has_digital_signature: bool = False
+    has_artifact_signature: bool = False
 
     model_config = {"from_attributes": True}
 

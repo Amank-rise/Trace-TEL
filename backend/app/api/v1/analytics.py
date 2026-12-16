@@ -30,10 +30,12 @@ from app.analytics.service import (
 from app.config import settings
 from app.core.audit import log_event
 from app.core.privacy import mask_analytics_data, should_mask_pii
+from app.core.heavy_jobs import HeavyJobSlot, require_heavy_job_slot
 from app.core.rbac import (
     get_current_user,
     get_user_case_role,
     require_case_access,
+    require_case_role,
     require_min_role,
 )
 from app.db.models import Case, CellSiteReference, CorrelationFinding, EvidenceFile, User
@@ -386,7 +388,8 @@ async def run_case_correlations(
     case_id: uuid.UUID,
     body: CorrelationRunRequest,
     current_user: User = Depends(require_min_role("INVESTIGATOR")),
-    _case_access: User = Depends(require_case_access),
+    _case_access: User = Depends(require_case_role("ANALYST")),
+    job_slot: HeavyJobSlot = Depends(require_heavy_job_slot),
     db: AsyncSession = Depends(get_db),
 ) -> CorrelationRunResponse:
     case_result = await db.execute(
@@ -398,7 +401,8 @@ async def run_case_correlations(
     start_utc, end_utc = _validate_time_range(body.start_utc, body.end_utc)
     datasets = await load_case_datasets(db, case_id)
     try:
-        candidates, run_stats = generate_candidate_findings(
+        candidates, run_stats = await job_slot.run_sync(
+            generate_candidate_findings,
             datasets,
             window_seconds=body.window_seconds,
             start_utc=start_utc,
@@ -484,7 +488,7 @@ async def review_correlation_finding(
     finding_id: uuid.UUID,
     body: FindingReviewRequest,
     current_user: User = Depends(require_min_role("INVESTIGATOR")),
-    _case_access: User = Depends(require_case_access),
+    _case_access: User = Depends(require_case_role("ANALYST")),
     db: AsyncSession = Depends(get_db),
 ) -> CorrelationFindingResponse:
     result = await db.execute(

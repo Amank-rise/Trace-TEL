@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import io
+import itertools
 import re
 from typing import Optional
 
@@ -61,6 +62,7 @@ TELECOM_TOKENS: frozenset[str] = frozenset({
 
 # Maximum lines to scan when searching for the header
 _MAX_SCAN_LINES = 30
+_MAX_SCAN_LINE_CHARS = 64 * 1024
 
 
 def detect_header_row(
@@ -124,7 +126,9 @@ def detect_header_row(
     except UnicodeDecodeError:
         text = content.decode("latin-1", errors="replace")
 
-    lines: list[str] = text.splitlines()[:_MAX_SCAN_LINES]
+    lines = list(itertools.islice(io.StringIO(text), _MAX_SCAN_LINES))
+    if any(len(line) > _MAX_SCAN_LINE_CHARS for line in lines):
+        raise ValueError("Evidence contains an oversized preamble or header line.")
 
     if not lines:
         return 0, ","
@@ -208,6 +212,8 @@ def _score_line(line: str, delimiter: str) -> int:
 
     score = 0
     for cell in cells:
+        if len(cell) > 256:
+            continue
         token = normalize_token(cell.strip())
         if token in TELECOM_TOKENS:
             score += 1

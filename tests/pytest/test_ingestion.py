@@ -39,13 +39,56 @@ class TestFileValidator:
     """Unit tests for file_validator.validate_and_hash_upload."""
 
     @pytest.mark.asyncio
+    async def test_streaming_validator_hashes_to_disk_with_size_limit(self, tmp_path):
+        from app.ingestion.file_validator import validate_upload_to_path
+        from unittest.mock import AsyncMock, MagicMock
+
+        payload = b"msisdn,duration\n9876543210,30\n"
+        mock_file = MagicMock()
+        mock_file.filename = "evidence.csv"
+        mock_file.content_type = "text/csv"
+        mock_file.read = AsyncMock(side_effect=[
+            payload[:7],
+            payload[7:],
+            b"",
+        ])
+
+        path, digest, file_type = await validate_upload_to_path(
+            mock_file,
+            tmp_path,
+            max_bytes=len(payload),
+        )
+
+        assert path.suffix == ".csv"
+        assert path.read_bytes() == payload
+        assert digest == hashlib.sha256(payload).hexdigest()
+        assert file_type == "csv"
+
+    @pytest.mark.asyncio
+    async def test_streaming_validator_removes_oversized_temporary_file(self, tmp_path):
+        from app.ingestion.file_validator import validate_upload_to_path
+        from unittest.mock import AsyncMock, MagicMock
+        from fastapi import HTTPException
+
+        mock_file = MagicMock()
+        mock_file.filename = "too-large.csv"
+        mock_file.content_type = "text/csv"
+        mock_file.read = AsyncMock(side_effect=[b"four", b""])
+
+        with pytest.raises(HTTPException) as error:
+            await validate_upload_to_path(mock_file, tmp_path, max_bytes=3)
+
+        assert error.value.status_code == 413
+        assert not list(tmp_path.iterdir())
+
+    @pytest.mark.asyncio
     async def test_valid_csv_accepted(self):
         from app.ingestion.file_validator import validate_and_hash_upload
         from unittest.mock import AsyncMock, MagicMock
 
         csv_bytes = b"msisdn,duration\n9876543210,30\n"
         mock_file = MagicMock()
-        mock_file.read = AsyncMock(return_value=csv_bytes)
+        mock_file.read = AsyncMock(side_effect=[csv_bytes, b""])
 
         content, sha256, file_type = await validate_and_hash_upload(mock_file)
         assert file_type == "csv"
@@ -65,10 +108,27 @@ class TestFileValidator:
         xlsx_bytes = stream.getvalue()
         assert xlsx_bytes.startswith(XLSX_MAGIC)
         mock_file = MagicMock()
-        mock_file.read = AsyncMock(return_value=xlsx_bytes)
+        mock_file.read = AsyncMock(side_effect=[xlsx_bytes, b""])
 
         content, sha256, file_type = await validate_and_hash_upload(mock_file)
         assert file_type == "xlsx"
+
+    def test_xlsx_evidence_loader_uses_calamine(self):
+        from app.api.v1.evidence import _load_dataframe
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.append(["Operator export"])
+        worksheet.append(["MSISDN", "Duration"])
+        worksheet.append(["9876543210", 30])
+        stream = io.BytesIO()
+        workbook.save(stream)
+
+        dataframe = _load_dataframe(stream.getvalue(), "xlsx", 1, ",")
+
+        assert dataframe.columns == ["MSISDN", "Duration"]
+        assert dataframe.height == 1
 
     @pytest.mark.asyncio
     async def test_zip_archive_extracts_supported_evidence_member(self):
@@ -84,7 +144,7 @@ class TestFileValidator:
             zipped.writestr("../ignored.txt", "ignored")
         mock_file = MagicMock()
         mock_file.filename = "evidence.zip"
-        mock_file.read = AsyncMock(return_value=archive.getvalue())
+        mock_file.read = AsyncMock(side_effect=[archive.getvalue(), b""])
 
         content, digest, file_type = await validate_and_hash_upload(mock_file)
         extracted, extracted_type, member_name = extract_first_supported_zip_entry(content)
@@ -102,7 +162,7 @@ class TestFileValidator:
         from unittest.mock import AsyncMock, MagicMock
 
         mock_file = MagicMock()
-        mock_file.read = AsyncMock(return_value=XLSX_MAGIC + b"not a workbook")
+        mock_file.read = AsyncMock(side_effect=[XLSX_MAGIC + b"not a workbook", b""])
         with pytest.raises(HTTPException) as exc_info:
             await validate_and_hash_upload(mock_file)
         assert exc_info.value.status_code == 400
@@ -122,6 +182,39 @@ class TestFileValidator:
         assert exc_info.value.status_code == 413
 
     @pytest.mark.asyncio
+    async def test_upload_reads_only_up_to_size_limit_plus_one_byte(self):
+        from fastapi import HTTPException
+        from app.ingestion.file_validator import validate_and_hash_upload
+        from unittest.mock import AsyncMock, MagicMock
+
+        mock_file = MagicMock()
+        mock_file.read = AsyncMock(side_effect=[b"1234", b"5"])
+
+        with pytest.raises(HTTPException) as exc_info:
+            await validate_and_hash_upload(mock_file, max_bytes=4)
+
+        assert exc_info.value.status_code == 413
+        assert [call.args[0] for call in mock_file.read.await_args_list] == [5, 1]
+
+    @pytest.mark.asyncio
+    async def test_declared_mime_must_match_detected_format(self):
+        from fastapi import HTTPException
+        from app.ingestion.file_validator import validate_and_hash_upload
+        from unittest.mock import AsyncMock, MagicMock
+
+        mock_file = MagicMock()
+        mock_file.filename = "evidence.csv"
+        mock_file.content_type = "application/pdf"
+        mock_file.read = AsyncMock(
+            side_effect=[b"msisdn,duration\n9876543210,30\n", b""]
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await validate_and_hash_upload(mock_file)
+
+        assert exc_info.value.status_code == 415
+
+    @pytest.mark.asyncio
     async def test_binary_garbage_rejected(self):
         from fastapi import HTTPException
         from app.ingestion.file_validator import validate_and_hash_upload
@@ -131,7 +224,7 @@ class TestFileValidator:
         # bytes 0x01–0x08 are non-printable control chars
         binary_bytes = bytes([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08] * 600)
         mock_file = MagicMock()
-        mock_file.read = AsyncMock(return_value=binary_bytes)
+        mock_file.read = AsyncMock(side_effect=[binary_bytes, b""])
 
         with pytest.raises(HTTPException) as exc_info:
             await validate_and_hash_upload(mock_file)
@@ -917,6 +1010,86 @@ class TestNormaliseDataframe:
         assert quality["error_rows"] >= 1
         assert isinstance(quality["flag_counts"], dict)
         assert isinstance(quality["sample_errors"], list)
+
+
+class TestStreamingIngestion:
+    def test_csv_batches_preserve_global_duplicates_and_source_row_numbers(
+        self, tmp_path, monkeypatch
+    ):
+        from app.config import settings
+        from app.ingestion.fuzzy_mapper import map_columns
+        from app.ingestion.parquet_writer import (
+            get_parquet_paths_for_file,
+            read_parquet_file,
+        )
+        from app.ingestion.streaming import (
+            detect_header_row_from_path,
+            process_evidence_in_batches,
+            source_headers_from_path,
+        )
+
+        source_path = tmp_path / "tower.csv"
+        source_path.write_text(
+            "Operator export\n"
+            "Event Time,Subscriber ID,Cell ID\n"
+            "2026-12-14T10:00:00Z,+919123456789,404-11-9988-77665\n"
+            "2026-12-14T10:00:00Z,+919123456789,404-11-9988-77665\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(settings, "DUCKDB_PATH", str(tmp_path / "analytical"))
+        monkeypatch.setattr(settings, "ENCRYPT_AT_REST", False)
+
+        header_row, delimiter = detect_header_row_from_path(source_path, "csv")
+        headers = source_headers_from_path(
+            source_path,
+            "csv",
+            header_row,
+            delimiter,
+        )
+        quality, sample_rows, row_count, parts_directory = process_evidence_in_batches(
+            source_path,
+            "csv",
+            headers,
+            header_row,
+            delimiter,
+            map_columns(headers, "TOWER"),
+            "TOWER",
+            "stream-test",
+            "case-stream-test",
+            "Asia/Kolkata",
+            tmp_path / "staged-parts",
+            batch_rows=1,
+        )
+
+        assert row_count == 2
+        assert quality["duplicate_rows"] == 1
+        assert sample_rows[0]["Subscriber ID"] == "+919123456789"
+        assert len(list(parts_directory.glob("*.parquet"))) == 2
+        final_parts_directory = (
+            Path(settings.DUCKDB_PATH)
+            / "case_case-stream-test"
+            / "tower"
+            / "stream-test.parts"
+        )
+        final_parts_directory.parent.mkdir(parents=True, exist_ok=True)
+        parts_directory.replace(final_parts_directory)
+        part_paths = get_parquet_paths_for_file(
+            "case-stream-test",
+            "TOWER",
+            "stream-test",
+        )
+        assert len(part_paths) == 2
+
+        frames = [
+            read_parquet_file(path, "case-stream-test")
+            for path in part_paths
+        ]
+        assert [
+            row["source_row_num"]
+            for frame in frames
+            for row in frame.to_dicts()
+        ] == [1, 2]
+        assert "DUPLICATE_ROW" in frames[1]["validation_flags"][0]
 
 
 class TestParquetWriter:

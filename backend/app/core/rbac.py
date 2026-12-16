@@ -6,8 +6,9 @@ Provides:
     ``access_token`` cookie and returns the authenticated User ORM object.
   - ``require_role(*roles)``: factory returning a dependency that restricts
     access to users whose role is in *roles*.
-  - ``require_case_access(case_id, min_role)``: dependency verifying the
-    current user is a member of the given case with at least *min_role*.
+  - ``require_case_access``: dependency verifying the current user has at
+    least VIEWER access to the case.
+  - ``require_case_role(min_role)``: factory for a fixed minimum case role.
     ADMIN and SUPERVISOR bypass the case-level ACL.
 """
 from __future__ import annotations
@@ -204,21 +205,12 @@ async def get_user_case_role(
     return result.scalar_one_or_none()
 
 
-async def require_case_access(
-    case_id: uuid.UUID = Path(...),
-    min_role: str = "VIEWER",
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+async def _check_case_access(
+    case_id: uuid.UUID,
+    min_role: str,
+    current_user: User,
+    db: AsyncSession,
 ) -> User:
-    """
-    Verify the current user may access the given case with at least *min_role*.
-
-    SUPERVISOR (and ADMIN unless ``STRICT_ADMIN_CASE_ISOLATION`` is enabled)
-    bypass the case-level ACL. All other roles require a ``case_members`` row.
-
-    Raises ``403 Forbidden`` if the user is not a member (or the membership
-    role is insufficient).
-    """
     if current_user.role == "SUPERVISOR":
         return current_user
     if current_user.role == "ADMIN" and not settings.STRICT_ADMIN_CASE_ISOLATION:
@@ -251,3 +243,27 @@ async def require_case_access(
         )
 
     return current_user
+
+
+async def require_case_access(
+    case_id: uuid.UUID = Path(...),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    """Require VIEWER access without allowing callers to lower the threshold."""
+    return await _check_case_access(case_id, "VIEWER", current_user, db)
+
+
+def require_case_role(min_role: str) -> Callable:
+    """Return a dependency requiring a fixed minimum case role."""
+    if min_role not in CASE_ROLE_HIERARCHY:
+        raise ValueError(f"Unknown case role: {min_role}")
+
+    async def _check(
+        case_id: uuid.UUID = Path(...),
+        current_user: User = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db),
+    ) -> User:
+        return await _check_case_access(case_id, min_role, current_user, db)
+
+    return _check

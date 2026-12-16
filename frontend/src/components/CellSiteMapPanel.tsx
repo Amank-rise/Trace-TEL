@@ -419,17 +419,30 @@ export function CellSiteMapPanel({
         if (!feature || feature.geometry.type !== 'Point') return;
         const props = feature.properties ?? {};
         const coords = feature.geometry.coordinates as [number, number];
+        const popupContent = document.createElement('div');
+        popupContent.style.color = '#0f172a';
+        popupContent.style.fontSize = '12px';
+        const cellId = document.createElement('strong');
+        cellId.textContent = String(props.cell_id ?? '');
+        popupContent.append(
+          cellId,
+          document.createTextNode(` (${String(props.status ?? '')})`),
+          document.createElement('br'),
+          document.createTextNode(`Operator: ${String(props.operator ?? '')}`),
+          document.createElement('br'),
+          document.createTextNode(String(props.address ?? '')),
+          document.createElement('br'),
+          document.createTextNode(
+            `Azimuth: ${String(props.azimuth ?? '')}° · Est. range: ${String(props.range_m ?? '')}m`,
+          ),
+          document.createElement('br'),
+        );
+        const notice = document.createElement('em');
+        notice.textContent = 'Reference tower estimate — not GPS';
+        popupContent.append(notice);
         new maplibregl.Popup()
           .setLngLat(coords)
-          .setHTML(
-            `<div style="color:#0f172a;font-size:12px">
-              <strong>${props.cell_id}</strong> (${props.status})<br/>
-              Operator: ${props.operator}<br/>
-              ${props.address}<br/>
-              Azimuth: ${props.azimuth}° · Est. range: ${props.range_m}m<br/>
-              <em>Reference tower estimate — not GPS</em>
-            </div>`,
-          )
+          .setDOMContent(popupContent)
           .addTo(map);
       });
 

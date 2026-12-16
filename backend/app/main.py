@@ -11,6 +11,7 @@ from typing import AsyncGenerator
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.config import settings
 
@@ -95,6 +96,7 @@ app = FastAPI(
         "for law-enforcement investigators. 100% local — no external network calls."
     ),
     version=settings.APP_VERSION,
+    debug=False,
     docs_url="/api/docs" if settings.EXPOSE_API_DOCS else None,
     redoc_url="/api/redoc" if settings.EXPOSE_API_DOCS else None,
     openapi_url="/api/openapi.json" if settings.EXPOSE_API_DOCS else None,
@@ -102,9 +104,46 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; base-uri 'self'; object-src 'none'; "
+    "frame-ancestors 'none'; form-action 'self'; "
+    "script-src 'self' blob:; worker-src 'self' blob:; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "font-src 'self' data:; connect-src 'self'"
+)
+
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("origin")
+        if origin not in settings.ALLOWED_ORIGINS:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Missing or untrusted Origin header."},
+            )
+
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            request_size = int(content_length)
+        except ValueError:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Invalid Content-Length header."},
+            )
+        content_type = request.headers.get("content-type", "").lower()
+        max_request_bytes = (
+            settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024 + 1024 * 1024
+            if content_type.startswith("multipart/form-data")
+            else 1024 * 1024
+        )
+        if request_size < 0 or request_size > max_request_bytes:
+            return JSONResponse(
+                status_code=413,
+                content={"detail": "Request body exceeds the configured size limit."},
+            )
+
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
@@ -113,6 +152,9 @@ async def add_security_headers(request: Request, call_next):
         "Permissions-Policy", "geolocation=(), microphone=(), camera=()"
     )
     response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy", CONTENT_SECURITY_POLICY
+    )
     if request.url.path.startswith("/api/"):
         response.headers.setdefault(
             "Cache-Control", "no-store, no-cache, must-revalidate"
@@ -129,7 +171,7 @@ app.add_middleware(
     allow_origins=settings.ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "Accept", "X-CSRF-Token", "X-Requested-With"],
 )
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,20 @@
+FROM postgis/postgis:16-3.4 AS tiger-geocoder-files
+
+FROM golang:1.26-alpine AS gosu-builder
+
+ARG GOSU_VERSION=1.20
+
+RUN apk add --no-cache git
+
+WORKDIR /src
+RUN git clone --depth 1 --branch "${GOSU_VERSION}" https://github.com/tianon/gosu.git .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /gosu .
+
+FROM postgis/postgis:16-3.7-alpine
+
+USER root
+
+RUN apk upgrade --no-cache
+
+COPY --from=tiger-geocoder-files /usr/share/postgresql/16/extension/postgis_tiger_geocoder* /usr/local/share/postgresql/extension/
+COPY --from=gosu-builder /gosu /usr/local/bin/gosu

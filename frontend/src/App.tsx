@@ -2130,10 +2130,10 @@ function ReportsPanel({ caseId, canGenerate }: { caseId: string; canGenerate: bo
                   <button className={compactSecondaryButton} disabled={!report.report_sha256} onClick={() => void download(report.report_id, report.report_type)}>
                     <Download className="h-3.5 w-3.5" /> Download
                   </button>
-                  <button className={compactSecondaryButton} disabled={!report.manifest_json?.digital_signature} onClick={() => void verifySignature(report.report_id)}>
+                  <button className={compactSecondaryButton} disabled={!report.has_digital_signature} onClick={() => void verifySignature(report.report_id)}>
                     <ShieldCheck className="h-3.5 w-3.5" /> Verify signature
                   </button>
-                  <button className={compactSecondaryButton} disabled={!report.manifest_json?.artifact_signature} onClick={() => void downloadSignature(report.report_id)}>
+                  <button className={compactSecondaryButton} disabled={!report.has_artifact_signature} onClick={() => void downloadSignature(report.report_id)}>
                     <Download className="h-3.5 w-3.5" /> .sig.json
                   </button>
                 </div>

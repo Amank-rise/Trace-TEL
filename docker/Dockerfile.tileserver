@@ -1,0 +1,15 @@
+FROM maptiler/tileserver-gl:v5.8.0
+
+USER root
+WORKDIR /usr/src/app
+
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get purge -y --auto-remove linux-libc-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN npm pkg set overrides.tar=8.0.2 \
+    && npm install --omit=dev --no-audit \
+    && rm -rf /usr/lib/node_modules/npm /usr/bin/npm /usr/bin/npx
+
+USER node

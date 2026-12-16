@@ -25,6 +25,17 @@ CREATE TRIGGER trg_reports_immutable
     FOR EACH ROW EXECUTE FUNCTION prevent_forensic_record_mutation();
 """
     )
+    op.execute(
+        """
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tracetel_app') THEN
+        REVOKE UPDATE, DELETE, TRUNCATE ON TABLE reports FROM tracetel_app;
+    END IF;
+END
+$$;
+"""
+    )
 
 
 def downgrade() -> None:

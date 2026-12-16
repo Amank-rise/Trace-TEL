@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime
 import math
 import re
-from typing import Any
+from typing import Any, Callable
 
 import polars as pl
 
@@ -35,7 +35,11 @@ _IMPORTABLE_FIELDS = {
     "verification_status",
     "verified_date",
 }
-def normalize_cell_site_rows(df: pl.DataFrame) -> tuple[list[dict[str, Any]], list[str]]:
+def normalize_cell_site_rows(
+    df: pl.DataFrame,
+    row_offset: int = 0,
+    is_duplicate: Callable[[str], bool] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Map operator headers and validate every row before any database writes."""
     mappings = map_columns(df.columns, "CELL_SITE")
     source_headers = {_header_token(column) for column in df.columns}
@@ -78,7 +82,8 @@ def normalize_cell_site_rows(df: pl.DataFrame) -> tuple[list[dict[str, Any]], li
     normalized_rows: list[dict[str, Any]] = []
     seen_cell_ids: set[str] = set()
 
-    for row_number, row in enumerate(mapped.to_dicts(), start=1):
+    for row_index, row in enumerate(mapped.to_dicts(), start=1):
+        row_number = row_offset + row_index
         mcc = _bounded_integer(row.get("mcc"), "mcc", row_number, 1, 999)
         mnc = _bounded_integer(row.get("mnc"), "mnc", row_number, 0, 999)
         lac_tac = _bounded_integer(
@@ -110,7 +115,12 @@ def normalize_cell_site_rows(df: pl.DataFrame) -> tuple[list[dict[str, Any]], li
             raise ValueError(
                 f"Row {row_number}: cell identifier is empty and no safe composite key can be built."
             )
-        if cell_id in seen_cell_ids:
+        duplicate = (
+            is_duplicate(cell_id)
+            if is_duplicate is not None
+            else cell_id in seen_cell_ids
+        )
+        if duplicate:
             raise ValueError(f"Row {row_number}: duplicate cell identifier {cell_id!r}.")
         seen_cell_ids.add(cell_id)
 

@@ -21,7 +21,7 @@ from httpx import ASGITransport, AsyncClient
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 os.environ.setdefault(
     "JWT_SECRET",
-    "test_secret_that_is_long_enough_for_validation_at_least_32_chars",
+    "9f3c2a8b7d1e4f605a6c8b2d3e7f1904a5b6c7d8e9f01234ab56cd78ef9012ab",
 )
 os.environ.setdefault("APP_VERSION", "1.0.0-test")
 os.environ.setdefault("ENCRYPT_AT_REST", "false")
@@ -59,6 +59,7 @@ async def test_client(test_app) -> AsyncGenerator[AsyncClient, None]:
     async with AsyncClient(
         transport=ASGITransport(app=test_app),
         base_url="http://testserver",
+        headers={"Origin": "http://localhost:3000"},
     ) as client:
         yield client
 

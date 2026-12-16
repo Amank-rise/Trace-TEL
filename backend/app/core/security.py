@@ -3,7 +3,7 @@ TRACE-TEL — Security primitives.
 
 Provides:
   - Argon2id password hashing / verification (via argon2-cffi)
-  - JWT access + refresh token creation / decoding (via python-jose, HS256)
+  - JWT access + refresh token creation / decoding (via PyJWT, HS256)
   - SHA-256 audit entry hash computation (hash-chain building block)
 """
 from __future__ import annotations
@@ -20,7 +20,8 @@ from typing import Any
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, VerifyMismatchError
 from fastapi import HTTPException, status
-from jose import JWTError, jwt
+import jwt
+from jwt.exceptions import PyJWTError
 
 from app.config import settings
 
@@ -66,6 +67,8 @@ def needs_rehash(stored_hash: str) -> bool:
 _STATE_LOCK = threading.Lock()
 _REVOKED_TOKENS: dict[str, float] = {}
 _RATE_LIMIT_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+_MAX_RATE_LIMIT_BUCKETS = 10_000
+_RATE_LIMIT_CALLS = 0
 
 
 def revoke_token(jti: str | None, exp_ts: float | int | None = None) -> None:
@@ -107,11 +110,23 @@ def clear_revoked_tokens() -> None:
 
 def check_rate_limit(key: str, max_attempts: int, window_seconds: int = 60) -> bool:
     """Record one attempt for *key* and return True if allowed within *max_attempts*."""
+    global _RATE_LIMIT_CALLS
     if max_attempts <= 0:
         return True
     now = time.monotonic()
     cutoff = now - window_seconds
     with _STATE_LOCK:
+        _RATE_LIMIT_CALLS += 1
+        if _RATE_LIMIT_CALLS % 256 == 0 or len(_RATE_LIMIT_BUCKETS) >= _MAX_RATE_LIMIT_BUCKETS:
+            expired_keys = [
+                bucket_key
+                for bucket_key, bucket in _RATE_LIMIT_BUCKETS.items()
+                if not bucket or bucket[-1] <= cutoff
+            ]
+            for bucket_key in expired_keys:
+                del _RATE_LIMIT_BUCKETS[bucket_key]
+        if key not in _RATE_LIMIT_BUCKETS and len(_RATE_LIMIT_BUCKETS) >= _MAX_RATE_LIMIT_BUCKETS:
+            return False
         bucket = _RATE_LIMIT_BUCKETS[key]
         while bucket and bucket[0] <= cutoff:
             bucket.popleft()
@@ -123,15 +138,17 @@ def check_rate_limit(key: str, max_attempts: int, window_seconds: int = 60) -> b
 
 def clear_rate_limits() -> None:
     """Clear all in-memory rate-limit buckets (used by automated tests)."""
+    global _RATE_LIMIT_CALLS
     with _STATE_LOCK:
         _RATE_LIMIT_BUCKETS.clear()
+        _RATE_LIMIT_CALLS = 0
 
 
 def _extract_token_jti_exp(token: str) -> tuple[str | None, float | int | None]:
     """Best-effort extraction of (jti, exp) from a valid token for revocation."""
     try:
         payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[ALGORITHM])
-    except JWTError:
+    except PyJWTError:
         return None, None
     return payload.get("jti"), payload.get("exp")
 
@@ -188,7 +205,7 @@ def decode_token(token: str) -> dict[str, Any]:
     """
     try:
         payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[ALGORITHM])
-    except JWTError as exc:
+    except PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired authentication token.",

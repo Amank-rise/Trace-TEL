@@ -272,10 +272,11 @@ export interface ReportRecord {
   report_type: 'PDF' | 'XLSX';
   filter_snapshot_json: Record<string, unknown> | null;
   report_sha256: string | null;
-  manifest_json: Record<string, unknown> | null;
   generated_by: string;
   app_version: string | null;
   generated_at: string;
+  has_digital_signature: boolean;
+  has_artifact_signature: boolean;
 }
 
 export interface ReportSignatureVerification {

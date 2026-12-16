@@ -38,7 +38,9 @@ except ImportError:
 # ---------------------------------------------------------------------------
 config.set_main_option(
     "sqlalchemy.url",
-    _make_async_url(settings.DATABASE_URL).replace("%", "%%"),
+    _make_async_url(
+        settings.MIGRATION_DATABASE_URL or settings.DATABASE_URL
+    ).replace("%", "%%"),
 )
 
 

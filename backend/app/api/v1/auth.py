@@ -74,17 +74,44 @@ def _set_auth_cookies(
 
 
 def _clear_auth_cookies(response: Response) -> None:
-    response.delete_cookie("access_token", httponly=True, samesite="strict")
-    response.delete_cookie("refresh_token", httponly=True, samesite="strict")
+    response.delete_cookie(
+        "access_token",
+        httponly=True,
+        samesite="strict",
+        secure=settings.AUTH_COOKIE_SECURE,
+    )
+    response.delete_cookie(
+        "refresh_token",
+        httponly=True,
+        samesite="strict",
+        secure=settings.AUTH_COOKIE_SECURE,
+    )
 
 
 def _get_client_ip(request: Request) -> str | None:
+    import ipaddress
+
     peer_ip = request.client.host if request.client else None
-    if peer_ip and peer_ip in settings.TRUSTED_PROXY_IPS:
-        forwarded_for = request.headers.get("X-Forwarded-For")
-        if forwarded_for:
-            return forwarded_for.split(",")[0].strip()
-    return peer_ip
+    if not peer_ip or peer_ip not in settings.TRUSTED_PROXY_IPS:
+        return peer_ip
+    forwarded_for = request.headers.get("X-Forwarded-For")
+    if not forwarded_for:
+        return peer_ip
+
+    try:
+        chain = [
+            str(ipaddress.ip_address(value.strip()))
+            for value in forwarded_for.split(",")
+        ]
+    except ValueError:
+        return peer_ip
+
+    current_ip = peer_ip
+    for candidate in reversed(chain):
+        if current_ip not in settings.TRUSTED_PROXY_IPS:
+            break
+        current_ip = candidate
+    return current_ip
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +278,12 @@ async def login(
     user.failed_attempts = 0
     user.locked_until = None
     await db.flush()
+
+    for cookie_name in ("access_token", "refresh_token"):
+        previous_token = request.cookies.get(cookie_name)
+        if previous_token:
+            jti, expiry = _extract_token_jti_exp(previous_token)
+            revoke_token(jti, expiry)
 
     token_data = {
         "sub": str(user.user_id),

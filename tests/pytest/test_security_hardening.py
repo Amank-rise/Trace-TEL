@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import asyncio
+import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
@@ -11,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import polars as pl
 import pytest
 import pytest_asyncio
+import jwt as pyjwt
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -23,6 +26,7 @@ from app.core.security import (
     clear_revoked_tokens,
     hash_password,
 )
+from fastapi import HTTPException
 from app.db.base import Base
 from app.db.models import Case, CaseMember, CorrelationFinding, Report, User
 from app.ingestion.parquet_writer import read_parquet_file, write_parquet
@@ -79,6 +83,7 @@ async def sec_client():
             async with AsyncClient(
                 transport=ASGITransport(app=app),
                 base_url="https://testserver",
+                headers={"Origin": "http://localhost:3000"},
             ) as client:
                 yield client
     finally:
@@ -86,6 +91,94 @@ async def sec_client():
         clear_revoked_tokens()
         app.dependency_overrides.clear()
         app.dependency_overrides.update(prev)
+
+
+@pytest.mark.asyncio
+async def test_state_changing_request_rejects_untrusted_origin(sec_client: AsyncClient):
+    response = await sec_client.post(
+        "/api/v1/auth/logout",
+        headers={"Origin": "http://untrusted.invalid"},
+    )
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_login_rotates_existing_session_tokens(sec_client: AsyncClient):
+    username = f"rotate_user_{uuid.uuid4().hex[:8]}"
+    password = "StrongPass!2026"
+    async with _session_factory() as db:
+        db.add(
+            User(
+                username=username,
+                password_hash=hash_password(password),
+                role="INVESTIGATOR",
+                is_active=True,
+                failed_attempts=0,
+            )
+        )
+        await db.commit()
+
+    first_login = await sec_client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": password},
+    )
+    assert first_login.status_code == 200
+    old_access_token = first_login.cookies.get("access_token")
+    assert old_access_token
+    assert "httponly" in first_login.headers["set-cookie"].lower()
+    assert "samesite=strict" in first_login.headers["set-cookie"].lower()
+
+    second_login = await sec_client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": password},
+    )
+    assert second_login.status_code == 200
+
+    from app.core.security import decode_token
+
+    with pytest.raises(HTTPException, match="revoked"):
+        decode_token(old_access_token)
+
+
+def test_jwt_decoder_rejects_non_configured_algorithm():
+    from app.core.security import create_access_token, decode_token
+
+    valid_token = create_access_token({"sub": "algorithm-test"})
+    assert decode_token(valid_token)["sub"] == "algorithm-test"
+
+    alternate_token = pyjwt.encode(
+        {"sub": "algorithm-test"},
+        settings.JWT_SECRET,
+        algorithm="HS512",
+    )
+    with pytest.raises(HTTPException) as error:
+        decode_token(alternate_token)
+    assert error.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_heavy_job_slot_limits_concurrency_and_releases_after_timeout(monkeypatch):
+    from app.core import heavy_jobs
+
+    first_slot_generator = heavy_jobs.require_heavy_job_slot()
+    first_slot = await first_slot_generator.__anext__()
+    try:
+        with pytest.raises(HTTPException) as busy:
+            await heavy_jobs.require_heavy_job_slot().__anext__()
+        assert busy.value.status_code == 429
+
+        monkeypatch.setattr(heavy_jobs, "HEAVY_JOB_TIMEOUT_SECONDS", 0.01)
+        with pytest.raises(HTTPException) as timeout:
+            await first_slot.run_sync(time.sleep, 0.05)
+        assert timeout.value.status_code == 504
+
+        await asyncio.sleep(0.06)
+    finally:
+        await first_slot_generator.aclose()
+
+    next_slot_generator = heavy_jobs.require_heavy_job_slot()
+    next_slot = await next_slot_generator.__anext__()
+    await next_slot_generator.aclose()
 
 
 @pytest.mark.asyncio
@@ -158,6 +251,37 @@ async def test_at_rest_encryption_covers_vault_parquet_and_reports(
     assert b"confidential-dossier" not in on_disk_rpt
     assert rpt_digest == hashlib.sha256(report_bytes).hexdigest()
     assert decrypt_at_rest(on_disk_rpt, aad=str(case_id).encode("utf-8")) == report_bytes
+
+
+def test_chunked_at_rest_encryption_authenticates_each_stream(monkeypatch):
+    from app.core.crypto import (
+        STREAM_ENVELOPE_MAGIC,
+        decrypt_stream_at_rest,
+        encrypt_stream_at_rest,
+    )
+
+    monkeypatch.setattr(settings, "ENCRYPT_AT_REST", True)
+    monkeypatch.setattr(settings, "STORAGE_ENCRYPTION_KEY", None)
+    monkeypatch.setattr(settings, "JWT_SECRET", "stream-test-secret-with-sufficient-entropy")
+    aad = b"case-bound-data"
+    plaintext = b"telecom-evidence-row\n" * 10_000
+    encrypted = io.BytesIO()
+    encrypt_stream_at_rest(io.BytesIO(plaintext), encrypted, aad=aad, chunk_bytes=1024)
+    encrypted_bytes = encrypted.getvalue()
+
+    assert encrypted_bytes.startswith(STREAM_ENVELOPE_MAGIC)
+    assert plaintext not in encrypted_bytes
+
+    restored = io.BytesIO()
+    decrypt_stream_at_rest(io.BytesIO(encrypted_bytes), restored, aad=aad)
+    assert restored.getvalue() == plaintext
+
+    with pytest.raises(ValueError, match="authentication"):
+        decrypt_stream_at_rest(io.BytesIO(encrypted_bytes), io.BytesIO(), aad=b"wrong-case")
+    tampered = bytearray(encrypted_bytes)
+    tampered[-1] ^= 0x01
+    with pytest.raises(ValueError, match="authentication"):
+        decrypt_stream_at_rest(io.BytesIO(tampered), io.BytesIO(), aad=aad)
 
 
 @pytest.mark.asyncio
@@ -382,6 +506,170 @@ async def test_pii_masking_export_gate_and_strict_admin_isolation(
     await sec_client.post("/api/v1/auth/login", json={"username": admin_name, "password": "AdminPass!2026"})
     admin_denied = await sec_client.get(f"/api/v1/cases/{case_id}/analytics/findings")
     assert admin_denied.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_xlsx_evidence_upload_ingests_preamble_end_to_end(
+    sec_client: AsyncClient, tmp_path, monkeypatch
+):
+    from openpyxl import Workbook
+    from pathlib import Path
+    from sqlalchemy import select
+    from app.core.crypto import STREAM_ENVELOPE_MAGIC
+    from app.db.models import EvidenceFile
+
+    monkeypatch.setattr(settings, "VAULT_PATH", str(tmp_path / "vault"))
+    monkeypatch.setattr(settings, "DUCKDB_PATH", str(tmp_path / "analytical"))
+    monkeypatch.setattr(settings, "ENCRYPT_AT_REST", True)
+
+    username = f"xlsx_uploader_{uuid.uuid4().hex[:8]}"
+    password = "UploadPass!2026"
+    user_id = uuid.uuid4()
+    case_id = uuid.uuid4()
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.append(["Operator export"])
+    worksheet.append(["Event Time", "Subscriber ID", "Cell ID"])
+    worksheet.append(["2026-12-14T10:00:00Z", "+919123456789", "404-11-9988-77665"])
+    stream = io.BytesIO()
+    workbook.save(stream)
+
+    async with _session_factory() as db:
+        db.add(
+            User(
+                user_id=user_id,
+                username=username,
+                password_hash=hash_password(password),
+                role="INVESTIGATOR",
+                is_active=True,
+                failed_attempts=0,
+            )
+        )
+        case = Case(
+            case_id=case_id,
+            case_number=f"XLSX-{uuid.uuid4().hex[:8]}",
+            title="XLSX upload integration test",
+            status="OPEN",
+            created_by=user_id,
+        )
+        db.add(case)
+        await db.flush()
+        db.add(CaseMember(case_id=case_id, user_id=user_id, case_role="ANALYST"))
+        await db.commit()
+
+    login = await sec_client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": password},
+    )
+    assert login.status_code == 200
+
+    response = await sec_client.post(
+        f"/api/v1/cases/{case_id}/evidence/upload",
+        data={"dataset_type": "TOWER"},
+        files={
+            "file": (
+                "tower-dump.xlsx",
+                stream.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    assert payload["quality_summary"]["total_rows"] == 1
+    assert payload["sample_rows"][0]["Subscriber ID"] == "+919123456789"
+
+    row_response = await sec_client.get(
+        f"/api/v1/cases/{case_id}/evidence/{payload['file_id']}/row/1"
+    )
+    assert row_response.status_code == 200
+    assert row_response.json()["Subscriber ID"] == "+919123456789"
+
+    raw_rows_response = await sec_client.get(
+        f"/api/v1/cases/{case_id}/evidence/{payload['file_id']}/raw-rows?limit=1"
+    )
+    assert raw_rows_response.status_code == 200
+    raw_rows_payload = raw_rows_response.json()
+    subscriber_index = raw_rows_payload["headers"].index("Subscriber ID")
+    assert (
+        raw_rows_payload["rows"][0]["raw_values"][subscriber_index]
+        == "+919123456789"
+    )
+
+    async with _session_factory() as db:
+        evidence = await db.scalar(
+            select(EvidenceFile).where(EvidenceFile.file_id == payload["file_id"])
+        )
+        assert evidence is not None
+        assert evidence.total_rows == 1
+        stored_evidence = Path(evidence.vault_storage_path).read_bytes()
+        assert stored_evidence.startswith(STREAM_ENVELOPE_MAGIC)
+
+
+@pytest.mark.asyncio
+async def test_opencellid_import_processes_multiple_bounded_batches(
+    sec_client: AsyncClient, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "VAULT_PATH", str(tmp_path / "vault"))
+    monkeypatch.setattr(settings, "DUCKDB_PATH", str(tmp_path / "analytical"))
+    monkeypatch.setattr(settings, "ENCRYPT_AT_REST", False)
+
+    username = f"cell_import_{uuid.uuid4().hex[:8]}"
+    password = "CellImportPass!2026"
+    user_id = uuid.uuid4()
+    case_id = uuid.uuid4()
+    async with _session_factory() as db:
+        db.add(
+            User(
+                user_id=user_id,
+                username=username,
+                password_hash=hash_password(password),
+                role="SUPERVISOR",
+                is_active=True,
+                failed_attempts=0,
+            )
+        )
+        case = Case(
+            case_id=case_id,
+            case_number=f"CELL-{uuid.uuid4().hex[:8]}",
+            title="OpenCellID streaming integration test",
+            status="OPEN",
+            created_by=user_id,
+        )
+        db.add(case)
+        await db.flush()
+        db.add(CaseMember(case_id=case_id, user_id=user_id, case_role="ANALYST"))
+        await db.commit()
+
+    login = await sec_client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": password},
+    )
+    assert login.status_code == 200
+
+    lines = [
+        "radio,mcc,net,area,cell,unit,lat,lon,range,samples,created,updated"
+    ]
+    lines.extend(
+        f"LTE,404,10,21001,{cell_id},12,28.5355,77.391,1500,9,1700000000,1710000000"
+        for cell_id in range(1, 502)
+    )
+    response = await sec_client.post(
+        f"/api/v1/cases/{case_id}/cell-sites/import",
+        files={
+            "file": (
+                "opencellid.csv",
+                "\n".join(lines).encode("utf-8"),
+                "text/csv",
+            )
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    assert payload["upserted"] == 501
+    assert payload["attribution"].startswith("Cell tower data from OpenCellID")
 
 
 @pytest.mark.asyncio

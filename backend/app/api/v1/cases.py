@@ -25,7 +25,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.audit import log_event
-from app.core.rbac import get_current_user, require_case_access, require_min_role
+from app.core.rbac import (
+    get_current_user,
+    require_case_access,
+    require_case_role,
+    require_min_role,
+)
 from app.db.models import AnalystNote, AuditLog, Case, CaseMember, EvidenceFile, User
 from app.ingestion.vault_writer import read_vault_bytes
 from app.db.session import get_db
@@ -449,7 +454,7 @@ async def create_case_note(
     body: AnalystNoteCreate,
     case_id: uuid.UUID = Path(...),
     current_user: User = Depends(require_min_role("INVESTIGATOR")),
-    _case_access: User = Depends(require_case_access),
+    _case_access: User = Depends(require_case_role("ANALYST")),
     db: AsyncSession = Depends(get_db),
 ) -> AnalystNoteResponse:
     note = AnalystNote(
@@ -489,7 +494,7 @@ async def update_case_note(
     case_id: uuid.UUID = Path(...),
     note_id: uuid.UUID = Path(...),
     current_user: User = Depends(require_min_role("INVESTIGATOR")),
-    _case_access: User = Depends(require_case_access),
+    _case_access: User = Depends(require_case_role("ANALYST")),
     db: AsyncSession = Depends(get_db),
 ) -> AnalystNoteResponse:
     result = await db.execute(
@@ -528,7 +533,7 @@ async def delete_case_note(
     case_id: uuid.UUID = Path(...),
     note_id: uuid.UUID = Path(...),
     current_user: User = Depends(require_min_role("INVESTIGATOR")),
-    _case_access: User = Depends(require_case_access),
+    _case_access: User = Depends(require_case_role("ANALYST")),
     db: AsyncSession = Depends(get_db),
 ) -> None:
     result = await db.execute(

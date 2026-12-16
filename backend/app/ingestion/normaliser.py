@@ -25,7 +25,7 @@ import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Callable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import polars as pl
@@ -327,6 +327,8 @@ def normalise_dataframe(
     dataset_type: str,
     file_id: str,
     timezone_default: str = _DEFAULT_TIMEZONE,
+    source_row_offset: int = 0,
+    is_duplicate: Callable[[str], bool] | None = None,
 ) -> tuple[pl.DataFrame, dict]:
     """
     Main normalisation entry point.
@@ -438,7 +440,11 @@ def normalise_dataframe(
     # Step 2 — Add source_row_num (1-based)
     # ------------------------------------------------------------------
     df = df.with_columns(
-        pl.arange(1, df.height + 1, eager=True).alias("source_row_num")
+        pl.arange(
+            source_row_offset + 1,
+            source_row_offset + df.height + 1,
+            eager=True,
+        ).alias("source_row_num")
     )
 
     # ------------------------------------------------------------------
@@ -615,14 +621,14 @@ def normalise_dataframe(
     ])
     row_hashes = [_hash_row(row) for row in hash_df.select(canonical_cols).to_dicts()]
 
-    seen_hashes: set[str] = set()
-    is_duplicate: list[bool] = []
-    for h in row_hashes:
-        if h in seen_hashes:
-            is_duplicate.append(True)
-        else:
-            seen_hashes.add(h)
-            is_duplicate.append(False)
+    if is_duplicate is None:
+        seen_hashes: set[str] = set()
+        duplicate_rows: list[bool] = []
+        for row_hash in row_hashes:
+            duplicate_rows.append(row_hash in seen_hashes)
+            seen_hashes.add(row_hash)
+    else:
+        duplicate_rows = [is_duplicate(row_hash) for row_hash in row_hashes]
 
     # ------------------------------------------------------------------
     # Step 6 — Build validation_flags list per row
@@ -676,7 +682,7 @@ def normalise_dataframe(
                 flags.append(FLAG_MALFORMED_CELL_ID)
                 break
         # Duplicates
-        if is_duplicate[i]:
+        if duplicate_rows[i]:
             flags.append(FLAG_DUPLICATE_ROW)
         validation_flags.append(flags)
 

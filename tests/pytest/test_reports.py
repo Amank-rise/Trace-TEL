@@ -87,6 +87,7 @@ async def report_client():
             async with AsyncClient(
                 transport=ASGITransport(app=app),
                 base_url="https://testserver",
+                headers={"Origin": "http://localhost:3000"},
             ) as client:
                 yield client
     finally:
@@ -236,6 +237,7 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
     owner_id = uuid.uuid4()
     outsider_id = uuid.uuid4()
     auditor_id = uuid.uuid4()
+    viewer_id = uuid.uuid4()
     owner = User(
         user_id=owner_id,
         username=f"report_owner_{uuid.uuid4().hex[:8]}",
@@ -260,6 +262,14 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
         is_active=True,
         failed_attempts=0,
     )
+    viewer = User(
+        user_id=viewer_id,
+        username=f"report_viewer_{uuid.uuid4().hex[:8]}",
+        password_hash=hash_password("ReportPassword654!"),
+        role="INVESTIGATOR",
+        is_active=True,
+        failed_attempts=0,
+    )
     supervisor = User(
         user_id=uuid.uuid4(),
         username=f"report_supervisor_{uuid.uuid4().hex[:8]}",
@@ -271,7 +281,7 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
     monkeypatch.setattr(cases_api, "read_vault_bytes", lambda *_: b"original evidence")
     monkeypatch.setattr(auth_api, "check_rate_limit", lambda *args, **kwargs: True)
     async with _session_factory() as session:
-        session.add_all([owner, outsider, auditor, supervisor])
+        session.add_all([owner, outsider, auditor, viewer, supervisor])
         await session.flush()
         case = Case(
             case_number=f"RPT-{uuid.uuid4().hex[:8]}",
@@ -292,6 +302,13 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
             CaseMember(
                 case_id=case.case_id,
                 user_id=auditor.user_id,
+                case_role="VIEWER",
+            )
+        )
+        session.add(
+            CaseMember(
+                case_id=case.case_id,
+                user_id=viewer.user_id,
                 case_role="VIEWER",
             )
         )
@@ -368,6 +385,7 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
         owner_username = owner.username
         outsider_username = outsider.username
         auditor_username = auditor.username
+        viewer_username = viewer.username
 
     response = await report_client.post(
         "/api/v1/auth/login",
@@ -390,9 +408,9 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
     assert generated.status_code == 201, generated.text
     report = generated.json()
     assert "storage_path" not in report
-    assert report["manifest_json"]["section_63_certificate_draft"]["evidence_digests"][0]["sha512"]
-    assert report["manifest_json"]["digital_signature"]["algorithm"] == "Ed25519"
-    assert report["manifest_json"]["artifact_signature"]["algorithm"] == "Ed25519"
+    assert "manifest_json" not in report
+    assert report["has_digital_signature"] is True
+    assert report["has_artifact_signature"] is True
     verified = await report_client.get(
         f"/api/v1/cases/{case_id}/reports/{report['report_id']}/verify-signature"
     )
@@ -438,6 +456,12 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
         json={"username": auditor_username, "password": "ReportPassword789!"},
     )
     assert auditor_login.status_code == 200
+    auditor_report_list = await report_client.get(
+        f"/api/v1/cases/{case_id}/reports"
+    )
+    assert auditor_report_list.status_code == 200
+    assert "manifest_json" not in auditor_report_list.json()[0]
+    assert auditor_report_list.json()[0]["has_artifact_signature"] is True
     uploaded_verification = await report_client.post(
         "/api/v1/audit/verify-report",
         files={
@@ -447,6 +471,22 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
     )
     assert uploaded_verification.status_code == 200
     assert uploaded_verification.json()["verified"] is True
+    viewer_login = await report_client.post(
+        "/api/v1/auth/login",
+        json={"username": viewer_username, "password": "ReportPassword654!"},
+    )
+    assert viewer_login.status_code == 200
+    denied_report_generation = await report_client.post(
+        f"/api/v1/cases/{case_id}/reports",
+        json={"report_type": "PDF"},
+        params={"min_role": "VIEWER"},
+    )
+    assert denied_report_generation.status_code == 403
+    denied_mapping_preview = await report_client.get(
+        f"/api/v1/cases/{case_id}/evidence/{owner_source.file_id}/mapping-preview",
+        params={"min_role": "VIEWER"},
+    )
+    assert denied_mapping_preview.status_code == 403
     tampered_upload = await report_client.post(
         "/api/v1/audit/verify-report",
         files={
@@ -465,6 +505,8 @@ async def test_report_api_scopes_access_and_rejects_tampered_artifacts(
     listed = await report_client.get(f"/api/v1/cases/{case_id}/reports")
     assert listed.status_code == 200
     assert listed.json()[0]["report_sha256"] == sha256(b"controlled test report").hexdigest()
+    assert "manifest_json" not in listed.json()[0]
+    assert listed.json()[0]["has_digital_signature"] is True
 
     downloaded = await report_client.get(report["download_url"])
     assert downloaded.status_code == 200

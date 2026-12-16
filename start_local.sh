@@ -122,7 +122,7 @@ mkdir -p "$SCRIPT_DIR/backend/data/analytical"
 cd "$SCRIPT_DIR/backend"
 # shellcheck disable=SC1091
 source .venv/bin/activate
-uvicorn app.main:app --reload --port 8000 --host 127.0.0.1 &
+uvicorn app.main:app --reload --port 8000 --host 127.0.0.1 --limit-concurrency 32 --timeout-keep-alive 5 &
 BACKEND_PID=$!
 echo -e "${GREEN}  ✓ Backend started (PID $BACKEND_PID)${NC}"
 

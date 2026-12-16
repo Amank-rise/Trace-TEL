@@ -272,6 +272,15 @@ def upgrade() -> None:
         sa.CheckConstraint("outcome IN ('SUCCESS','DENIED','ERROR')",
                            name="ck_audit_logs_outcome"),
     )
+    op.execute("""
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tracetel_app') THEN
+        REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_logs, reports FROM tracetel_app;
+    END IF;
+END
+$$;
+""")
 
     # ------------------------------------------------------------------
     # Indexes

@@ -15,15 +15,17 @@ Routes:
 """
 from __future__ import annotations
 
-import csv
 import hashlib
 import io
 import json
 import math
+import os
+import shutil
+import tempfile
 import uuid
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Optional
 
 import polars as pl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
@@ -32,25 +34,47 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.audit import log_event
+from app.core.heavy_jobs import HeavyJobSlot, require_heavy_job_slot
 from app.core.privacy import mask_analytics_data, should_mask_pii
 from app.core.rbac import (
     get_current_user,
     get_user_case_role,
     require_case_access,
+    require_case_role,
     require_min_role,
 )
 from app.db.models import CellSiteReference, EvidenceFile, ParserTemplate, User
 from app.db.session import get_db
 from app.ingestion.file_validator import (
     extract_first_supported_zip_entry,
-    validate_and_hash_upload,
+    extract_first_supported_zip_entry_to_path,
+    validate_upload_to_path,
 )
 from app.ingestion.cell_site import normalize_cell_site_rows
 from app.ingestion.fuzzy_mapper import ColumnMapping, canonical_fields, map_columns
 from app.ingestion.normaliser import normalise_dataframe
-from app.ingestion.parquet_writer import get_parquet_paths, read_parquet_file, write_parquet
+from app.ingestion.parquet_writer import (
+    get_parquet_paths_for_file,
+    read_parquet_file,
+    read_parquet_rows,
+    remove_parquet_parts,
+    write_parquet,
+)
 from app.ingestion.preamble_detector import detect_header_row
-from app.ingestion.vault_writer import read_vault_bytes, write_to_vault
+from app.ingestion.streaming import (
+    DiskBackedDuplicateTracker,
+    detect_header_row_from_path,
+    file_type_for_path,
+    iter_source_dataframes,
+    iter_source_rows_from_path,
+    process_evidence_in_batches,
+    source_headers_from_path,
+)
+from app.ingestion.vault_writer import (
+    read_vault_bytes,
+    read_vault_to_path,
+    write_to_vault_from_path,
+)
 from app.schemas.evidence import (
     CellSiteListResponse,
     CellSiteResponse,
@@ -162,10 +186,10 @@ def _load_dataframe(
     """Load raw bytes into a Polars DataFrame using the detected parameters."""
     if file_type in ("xlsx", "xls"):
         # calamine engine: safe, no macro execution, no XXE risk
-        return pl.read_excel(
+        dataframe = pl.read_excel(
             io.BytesIO(content),
             engine="calamine",
-            read_options={"skip_rows": header_row_index},
+            read_options={"header_row": header_row_index},
         )
     else:
         # CSV — detect encoding
@@ -175,7 +199,7 @@ def _load_dataframe(
         except UnicodeDecodeError:
             encoding = "latin1"
 
-        return pl.read_csv(
+        dataframe = pl.read_csv(
             io.BytesIO(content),
             separator=delimiter,
             skip_rows=header_row_index,
@@ -183,6 +207,22 @@ def _load_dataframe(
             ignore_errors=True,
             encoding=encoding,
         )
+    if dataframe.width > 256 or any(len(str(column)) > 256 for column in dataframe.columns):
+        raise HTTPException(
+            status_code=413,
+            detail="Evidence headers exceed safe column-count or length limits.",
+        )
+    return dataframe
+
+
+def _detect_header_row(content: bytes) -> tuple[int, str]:
+    try:
+        return detect_header_row(content)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=413,
+            detail="Evidence contains an oversized preamble or header line.",
+        ) from exc
 
 
 def _json_safe_cell(value: Any) -> Any:
@@ -191,122 +231,6 @@ def _json_safe_cell(value: Any) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     return value
-
-
-def _source_headers(
-    content: bytes,
-    file_type: str,
-    header_row_index: int,
-    delimiter: str,
-) -> list[str]:
-    if file_type == "xlsx":
-        from openpyxl import load_workbook
-
-        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
-        try:
-            worksheet = workbook.active
-            row = next(
-                worksheet.iter_rows(
-                    min_row=header_row_index + 1,
-                    max_row=header_row_index + 1,
-                    values_only=True,
-                ),
-                (),
-            )
-            if not row:
-                raise HTTPException(status_code=422, detail="No header row found in evidence file.")
-            return [str(value) if value is not None else "" for value in row]
-        finally:
-            workbook.close()
-
-    if file_type == "xls":
-        frame = _load_dataframe(content, file_type, header_row_index, delimiter)
-        return [str(column) for column in frame.columns]
-
-    try:
-        text = content.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = content.decode("latin-1")
-    lines = text.splitlines(keepends=True)
-    if header_row_index >= len(lines):
-        raise HTTPException(status_code=422, detail="No header row found in evidence file.")
-    reader = csv.reader(
-        io.StringIO("".join(lines[header_row_index:])),
-        delimiter=delimiter,
-        strict=True,
-    )
-    try:
-        headers = next(reader)
-    except StopIteration as exc:
-        raise HTTPException(status_code=422, detail="No header row found in evidence file.") from exc
-    except csv.Error as exc:
-        raise HTTPException(status_code=422, detail="The evidence header row is malformed.") from exc
-    return headers
-
-
-def _iter_source_rows(
-    content: bytes,
-    file_type: str,
-    header_row_index: int,
-    delimiter: str,
-) -> Iterator[tuple[int, int, list[Any]]]:
-    """Yield physical source line, logical data row, and untouched cell values."""
-    if file_type == "xlsx":
-        from openpyxl import load_workbook
-
-        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
-        try:
-            worksheet = workbook.active
-            row_num = 0
-            for line_num, row in enumerate(
-                worksheet.iter_rows(min_row=header_row_index + 2, values_only=True),
-                start=header_row_index + 2,
-            ):
-                values = [_json_safe_cell(value) for value in row]
-                if not any(value is not None and value != "" for value in values):
-                    continue
-                row_num += 1
-                yield line_num, row_num, values
-        finally:
-            workbook.close()
-        return
-
-    if file_type == "xls":
-        frame = _load_dataframe(content, file_type, header_row_index, delimiter)
-        row_num = 0
-        for line_num, row in enumerate(frame.iter_rows(named=False), start=header_row_index + 2):
-            values = [_json_safe_cell(value) for value in row]
-            if not any(value is not None and value != "" for value in values):
-                continue
-            row_num += 1
-            yield line_num, row_num, values
-        return
-
-    try:
-        text = content.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = content.decode("latin-1")
-    lines = text.splitlines(keepends=True)
-    if header_row_index >= len(lines):
-        raise HTTPException(status_code=422, detail="No header row found in evidence file.")
-    reader = csv.reader(
-        io.StringIO("".join(lines[header_row_index:])),
-        delimiter=delimiter,
-        strict=True,
-    )
-    try:
-        next(reader)
-        row_num = 0
-        previous_end_line = reader.line_num
-        for values in reader:
-            source_line_num = header_row_index + previous_end_line + 1
-            previous_end_line = reader.line_num
-            if not values or not any(value != "" for value in values):
-                continue
-            row_num += 1
-            yield source_line_num, row_num, values
-    except csv.Error as exc:
-        raise HTTPException(status_code=422, detail="The evidence file contains a malformed CSV row.") from exc
 
 
 def _evidence_file_to_response(ef: EvidenceFile) -> EvidenceFileResponse:
@@ -342,7 +266,8 @@ async def upload_evidence(
     dataset_type: str = Form(..., description="CDR, IPDR, or TOWER"),
     template_id: Optional[str] = Form(None),
     current_user: User = Depends(require_min_role("INVESTIGATOR")),
-    _case_access: User = Depends(require_case_access),
+    _case_access: User = Depends(require_case_role("ANALYST")),
+    heavy_job: HeavyJobSlot = Depends(require_heavy_job_slot),
     db: AsyncSession = Depends(get_db),
 ) -> EvidenceUploadResponse:
     """
@@ -384,123 +309,164 @@ async def upload_evidence(
             )
         normalized_template_id = str(template_uuid)
 
-    # --- Step 1: Validate + hash ---
-    content, sha256_hash, file_type = await validate_and_hash_upload(
-        file, max_bytes=settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
-    )
-    processing_content = content
-    if file_type == "zip":
-        processing_content, file_type, archive_member = extract_first_supported_zip_entry(content)
-    else:
-        archive_member = None
-
-    # --- Step 2: Use the selected source template or detect preamble + delimiter ---
-    if parser_template is not None:
-        header_row_index = parser_template.header_row_index
-        delimiter = parser_template.delimiter
-    else:
-        header_row_index, delimiter = detect_header_row(processing_content)
-
-    # --- Step 3: Load into Polars ---
-    df_raw = _load_dataframe(processing_content, file_type, header_row_index, delimiter)
-
-    if df_raw.is_empty():
-        raise HTTPException(
-            status_code=422,
-            detail="The uploaded file contains no data rows after preamble detection.",
-        )
-
-    # --- Step 4: Apply the confirmed template or conservatively map known aliases ---
-    column_mappings = (
-        _template_mappings(df_raw.columns, parser_template, dataset_type)
-        if parser_template is not None
-        else map_columns(df_raw.columns, dataset_type)
-    )
-    timezone_default = (
-        parser_template.timezone_default
-        if parser_template is not None
-        else "Asia/Kolkata"
-    )
-
-    # Normalize and validate before persisting either the source or derived file.
     file_id = uuid.uuid4()
     file_id_str = str(file_id)
-    df_norm, quality_summary = normalise_dataframe(
-        df=df_raw,
-        column_mappings=column_mappings,
-        dataset_type=dataset_type,
-        file_id=file_id_str,
-        timezone_default=timezone_default,
-    )
-
     evidence_file: EvidenceFile | None = None
-    parquet_path: str | None = None
+    parts_directory: Path | None = None
+    temp_root = Path(settings.DUCKDB_PATH)
+    temp_root.mkdir(parents=True, exist_ok=True)
+    upload_temp = tempfile.TemporaryDirectory(
+        prefix="trace-tel-upload-",
+        dir=temp_root,
+    )
+    defer_temp_cleanup = False
     try:
-        # Persist only after parsing/normalization succeeds.
-        evidence_file = await write_to_vault(
-            content_bytes=content,
-            sha256_hash=sha256_hash,
-            original_filename=file.filename or "upload",
-            case_id=str(case_id),
-            dataset_type=dataset_type,
-            uploaded_by=str(current_user.user_id),
-            db=db,
-            template_id=normalized_template_id,
-            file_id=file_id,
+        temp_dir = upload_temp.name
+        upload_path, sha256_hash, file_type = await validate_upload_to_path(
+            file,
+            temp_dir,
+            max_bytes=settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024,
         )
-        parquet_path = write_parquet(
-            df=df_norm,
-            case_id=str(case_id),
-            dataset_type=dataset_type,
-            file_id=file_id_str,
+        processing_path = upload_path
+        if file_type == "zip":
+            processing_path, file_type, _archive_member = (
+                extract_first_supported_zip_entry_to_path(upload_path, temp_dir)
+            )
+
+        if parser_template is not None:
+            header_row_index = parser_template.header_row_index
+            delimiter = parser_template.delimiter
+        else:
+            header_row_index, delimiter = detect_header_row_from_path(
+                processing_path,
+                file_type,
+            )
+        source_headers = source_headers_from_path(
+            processing_path,
+            file_type,
+            header_row_index,
+            delimiter,
+        )
+        column_mappings = (
+            _template_mappings(source_headers, parser_template, dataset_type)
+            if parser_template is not None
+            else map_columns(source_headers, dataset_type)
+        )
+        timezone_default = (
+            parser_template.timezone_default
+            if parser_template is not None
+            else "Asia/Kolkata"
         )
 
-        evidence_file.total_rows = quality_summary["total_rows"]
-        evidence_file.valid_rows = quality_summary["valid_rows"]
-        evidence_file.duplicate_rows = quality_summary["duplicate_rows"]
-        evidence_file.error_rows = quality_summary["error_rows"]
-        evidence_file.quality_report_json = quality_summary
-        db.add(evidence_file)
-
-        await log_event(
-            db=db,
-            action_type="EVIDENCE_UPLOAD",
-            outcome="SUCCESS",
-            actor_id=current_user.user_id,
-            actor_username=current_user.username,
-            actor_role=current_user.role,
-            target_resource=f"/api/v1/cases/{case_id}/evidence/{file_id_str}",
-            context={
-                "file_id": file_id_str,
-                "original_filename": file.filename,
-                "dataset_type": dataset_type,
-                "sha256_hash": sha256_hash,
-                "total_rows": quality_summary["total_rows"],
-                "valid_rows": quality_summary["valid_rows"],
-            },
+        duplicate_result = await db.execute(
+            select(EvidenceFile).where(
+                EvidenceFile.case_id == case_id,
+                EvidenceFile.sha256_hash == sha256_hash,
+            )
         )
-        await db.commit()
-    except Exception as exc:
+        if duplicate_result.scalar_one_or_none() is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="This evidence file has already been uploaded to the case.",
+            )
+
+        staged_parts_directory = Path(temp_dir) / "normalized.parts"
+
+        def process_upload() -> tuple[dict, list[dict], int, Path]:
+            _ = upload_temp.name
+            return process_evidence_in_batches(
+                processing_path,
+                file_type,
+                source_headers,
+                header_row_index,
+                delimiter,
+                column_mappings,
+                dataset_type,
+                file_id_str,
+                str(case_id),
+                timezone_default,
+                staged_parts_directory,
+            )
+
         try:
-            await db.rollback()
-        except Exception as rollback_error:
-            exc.add_note(f"Database rollback failed: {rollback_error}")
-        if evidence_file is not None:
+            quality_summary, sample_rows, _, staged_directory = await heavy_job.run_sync(
+                process_upload,
+                timeout_seconds=900,
+            )
+        except HTTPException as exc:
+            if exc.status_code == 504:
+                defer_temp_cleanup = True
+            raise
+
+        parts_directory = (
+            Path(settings.DUCKDB_PATH)
+            / f"case_{case_id}"
+            / dataset_type.lower()
+            / f"{file_id_str}.parts"
+        )
+        parts_directory.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(staged_directory, parts_directory)
+
+        try:
+            evidence_file = await write_to_vault_from_path(
+                source_path=upload_path,
+                sha256_hash=sha256_hash,
+                original_filename=file.filename or "upload",
+                case_id=str(case_id),
+                dataset_type=dataset_type,
+                uploaded_by=str(current_user.user_id),
+                db=db,
+                template_id=normalized_template_id,
+                file_id=file_id,
+            )
+
+            evidence_file.total_rows = quality_summary["total_rows"]
+            evidence_file.valid_rows = quality_summary["valid_rows"]
+            evidence_file.duplicate_rows = quality_summary["duplicate_rows"]
+            evidence_file.error_rows = quality_summary["error_rows"]
+            evidence_file.quality_report_json = quality_summary
+            db.add(evidence_file)
+
+            await log_event(
+                db=db,
+                action_type="EVIDENCE_UPLOAD",
+                outcome="SUCCESS",
+                actor_id=current_user.user_id,
+                actor_username=current_user.username,
+                actor_role=current_user.role,
+                target_resource=f"/api/v1/cases/{case_id}/evidence/{file_id_str}",
+                context={
+                    "file_id": file_id_str,
+                    "original_filename": file.filename,
+                    "dataset_type": dataset_type,
+                    "sha256_hash": sha256_hash,
+                    "total_rows": quality_summary["total_rows"],
+                    "valid_rows": quality_summary["valid_rows"],
+                },
+            )
+            await db.commit()
+        except Exception as exc:
             try:
-                Path(evidence_file.vault_storage_path).unlink(missing_ok=True)
-            except OSError as cleanup_error:
-                exc.add_note(f"Vault cleanup failed: {cleanup_error}")
-        if parquet_path is not None:
-            try:
-                Path(parquet_path).unlink(missing_ok=True)
-            except OSError as cleanup_error:
-                exc.add_note(f"Parquet cleanup failed: {cleanup_error}")
-        raise
+                await db.rollback()
+            except Exception as rollback_error:
+                exc.add_note(f"Database rollback failed: {rollback_error}")
+            if evidence_file is not None:
+                try:
+                    Path(evidence_file.vault_storage_path).unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    exc.add_note(f"Vault cleanup failed: {cleanup_error}")
+            if parts_directory is not None:
+                try:
+                    shutil.rmtree(parts_directory)
+                except OSError as cleanup_error:
+                    exc.add_note(f"Parquet parts cleanup failed: {cleanup_error}")
+            raise
+    finally:
+        if not defer_temp_cleanup:
+            upload_temp.cleanup()
 
     assert evidence_file is not None
     await db.refresh(evidence_file)
-
-    sample_rows = df_raw.head(10).to_dicts()
 
     return EvidenceUploadResponse(
         file_id=evidence_file.file_id,
@@ -645,9 +611,16 @@ async def mapping_preview(
     case_id: uuid.UUID,
     file_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
-    _case_access: User = Depends(require_case_access),
+    _case_access: User = Depends(require_case_role("ANALYST")),
     db: AsyncSession = Depends(get_db),
 ) -> MappingPreviewResponse:
+    case_role = await get_user_case_role(db, current_user, case_id)
+    if should_mask_pii(current_user.role, case_role):
+        raise HTTPException(
+            status_code=403,
+            detail="Mapping previews are available only to case analysts and leads.",
+        )
+
     result = await db.execute(
         select(EvidenceFile).where(
             EvidenceFile.file_id == file_id,
@@ -680,7 +653,7 @@ async def mapping_preview(
         header_row_index = parser_template.header_row_index
         delimiter = parser_template.delimiter
     else:
-        header_row_index, delimiter = detect_header_row(content)
+        header_row_index, delimiter = _detect_header_row(content)
     df_raw = _load_dataframe(content, file_type, header_row_index, delimiter)
 
     dataset_type = ef.dataset_type or "CDR"
@@ -720,7 +693,7 @@ async def confirm_mapping(
     file_id: uuid.UUID,
     body: ConfirmMappingRequest,
     current_user: User = Depends(require_min_role("INVESTIGATOR")),
-    _case_access: User = Depends(require_case_access),
+    _case_access: User = Depends(require_case_role("ANALYST")),
     db: AsyncSession = Depends(get_db),
 ) -> EvidenceFileResponse:
     result = await db.execute(
@@ -760,7 +733,7 @@ async def confirm_mapping(
         header_row_index = parser_template.header_row_index
         delimiter = parser_template.delimiter
     else:
-        header_row_index, delimiter = detect_header_row(content)
+        header_row_index, delimiter = _detect_header_row(content)
     df_raw = _load_dataframe(content, file_type, header_row_index, delimiter)
 
     # Build ColumnMapping objects from analyst's confirmed input
@@ -821,6 +794,7 @@ async def confirm_mapping(
         dataset_type=dataset_type,
         file_id=str(file_id),
     )
+    remove_parquet_parts(str(case_id), dataset_type, str(file_id))
 
     # Optionally save as parser template
     if body.save_as_template and body.template_name:
@@ -944,20 +918,21 @@ async def get_raw_row(
     if ef is None:
         raise HTTPException(status_code=404, detail="Evidence file not found.")
 
-    dataset_type = (ef.dataset_type or "CDR").lower()
-    from pathlib import Path
-    parquet_path = (
-        Path(settings.DUCKDB_PATH)
-        / f"case_{case_id}"
-        / dataset_type
-        / f"{file_id}.parquet"
+    dataset_type = (ef.dataset_type or "CDR").upper()
+    parquet_paths = get_parquet_paths_for_file(
+        str(case_id),
+        dataset_type,
+        str(file_id),
     )
-    if not parquet_path.exists():
+    if not parquet_paths:
         raise HTTPException(status_code=404, detail="Parquet file not found.")
 
-    df = read_parquet_file(parquet_path, case_id)
-
-    matching = df.filter(pl.col("source_row_num") == row_num)
+    matching = read_parquet_rows(
+        str(case_id),
+        dataset_type,
+        str(file_id),
+        [row_num],
+    )
     if matching.is_empty():
         raise HTTPException(
             status_code=404,
@@ -1002,94 +977,113 @@ async def get_raw_evidence_rows(
     if evidence_file is None:
         raise HTTPException(status_code=404, detail="Evidence file not found.")
 
-    original_content = read_vault_bytes(evidence_file.vault_storage_path, case_id)
-    if hashlib.sha256(original_content).hexdigest() != evidence_file.sha256_hash:
-        raise HTTPException(
-            status_code=500,
-            detail="Evidence vault integrity verification failed; raw rows were not returned.",
-        )
-
-    content = original_content
-    if content.startswith(b"PK\x03\x04") and evidence_file.original_filename.lower().endswith(".zip"):
-        content, file_type, _archive_member = extract_first_supported_zip_entry(content)
-    elif content.startswith(b"PK\x03\x04"):
-        file_type = "xlsx"
-    elif content.startswith(b"\xD0\xCF\x11\xE0"):
-        file_type = "xls"
-    else:
-        file_type = "csv"
-
-    parser_template: ParserTemplate | None = None
-    if evidence_file.template_id is not None:
-        template_result = await db.execute(
-            select(ParserTemplate).where(
-                ParserTemplate.template_id == evidence_file.template_id
-            )
-        )
-        parser_template = template_result.scalar_one_or_none()
-    if parser_template is None:
-        header_row_index, delimiter = detect_header_row(content)
-    else:
-        header_row_index = parser_template.header_row_index
-        delimiter = parser_template.delimiter
-
-    headers = _source_headers(content, file_type, header_row_index, delimiter)
     term = (search or "").strip().casefold()
     start_index = (page - 1) * limit
     total_rows = 0
     matched_rows = 0
     selected: list[tuple[int, int, list[Any]]] = []
-    for source_line_num, source_row_num, values in _iter_source_rows(
-        content,
-        file_type,
-        header_row_index,
-        delimiter,
-    ):
-        total_rows += 1
-        if term and not any(
-            term in str(value).casefold()
-            for value in (*headers, *values)
-            if value is not None
+    dataset_type = (evidence_file.dataset_type or "CDR").upper()
+    temp_root = Path(settings.DUCKDB_PATH)
+    temp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix="trace-tel-raw-view-",
+        dir=temp_root,
+    ) as temp_dir:
+        raw_path = Path(temp_dir) / "evidence.upload"
+        read_vault_to_path(
+            evidence_file.vault_storage_path,
+            case_id,
+            raw_path,
+            evidence_file.sha256_hash,
+        )
+        file_type = file_type_for_path(raw_path, evidence_file.original_filename)
+        if file_type == "zip":
+            processing_path, file_type, _archive_member = (
+                extract_first_supported_zip_entry_to_path(raw_path, temp_dir)
+            )
+        else:
+            processing_path = raw_path.with_suffix(
+                {"csv": ".csv", "xls": ".xls", "xlsx": ".xlsx"}[file_type]
+            )
+            raw_path.replace(processing_path)
+
+        parser_template: ParserTemplate | None = None
+        if evidence_file.template_id is not None:
+            template_result = await db.execute(
+                select(ParserTemplate).where(
+                    ParserTemplate.template_id == evidence_file.template_id
+                )
+            )
+            parser_template = template_result.scalar_one_or_none()
+        if parser_template is None:
+            header_row_index, delimiter = detect_header_row_from_path(
+                processing_path,
+                file_type,
+            )
+        else:
+            header_row_index = parser_template.header_row_index
+            delimiter = parser_template.delimiter
+
+        headers = source_headers_from_path(
+            processing_path,
+            file_type,
+            header_row_index,
+            delimiter,
+        )
+        for source_line_num, source_row_num, values in iter_source_rows_from_path(
+            processing_path,
+            file_type,
+            headers,
+            header_row_index,
+            delimiter,
         ):
-            continue
-        matched_rows += 1
-        if start_index < matched_rows <= start_index + limit:
-            selected.append((source_line_num, source_row_num, values))
+            total_rows += 1
+            if term and not any(
+                term in str(value).casefold()
+                for value in (*headers, *values)
+                if value is not None
+            ):
+                continue
+            matched_rows += 1
+            if start_index < matched_rows <= start_index + limit:
+                selected.append((source_line_num, source_row_num, values))
 
     normalized_by_row: dict[int, dict[str, Any]] = {}
-    dataset_type = (evidence_file.dataset_type or "CDR").upper()
     if selected and dataset_type == "CELL_SITE":
-        source_frame = _load_dataframe(content, file_type, header_row_index, delimiter)
+        source_frame = pl.DataFrame(
+            [values for _, _, values in selected],
+            schema=[(header, pl.Utf8) for header in headers],
+            orient="row",
+        )
         normalized_rows, _unmapped = normalize_cell_site_rows(source_frame)
         normalized_by_row = {
-            index: {
+            source_row_num: {
                 key: value
                 for key, value in row.items()
                 if key != "_provided_fields"
             }
-            for index, row in enumerate(normalized_rows, start=1)
-            if start_index < index <= start_index + limit
+            for (_, source_row_num, _), row in zip(selected, normalized_rows)
         }
     elif selected and dataset_type in {"CDR", "IPDR", "TOWER"}:
-        parquet_path = (
-            Path(settings.DUCKDB_PATH)
-            / f"case_{case_id}"
-            / dataset_type.lower()
-            / f"{file_id}.parquet"
-        )
-        if parquet_path.is_file():
-            normalized_frame = read_parquet_file(parquet_path, case_id)
+        if get_parquet_paths_for_file(
+            str(case_id),
+            dataset_type,
+            str(file_id),
+        ):
+            row_numbers = [source_row_num for _, source_row_num, _ in selected]
+            normalized_frame = read_parquet_rows(
+                str(case_id),
+                dataset_type,
+                str(file_id),
+                row_numbers,
+            )
             if "source_row_num" in normalized_frame.columns:
-                row_numbers = [source_row_num for _, source_row_num, _ in selected]
-                page_frame = normalized_frame.filter(
-                    pl.col("source_row_num").is_in(row_numbers)
-                )
                 internal_columns = {
                     "file_id",
                     "raw_row_json",
                     "source_row_num",
                 }
-                for normalized_row in page_frame.to_dicts():
+                for normalized_row in normalized_frame.to_dicts():
                     source_row_num = int(normalized_row["source_row_num"])
                     normalized_by_row[source_row_num] = {
                         key: _json_safe_cell(value)
@@ -1176,6 +1170,7 @@ async def import_cell_sites(
     file: UploadFile = File(...),
     current_user: User = Depends(require_min_role("SUPERVISOR")),
     _case_access: User = Depends(require_case_access),
+    _heavy_job: HeavyJobSlot = Depends(require_heavy_job_slot),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """
@@ -1183,26 +1178,6 @@ async def import_cell_sites(
     Required columns: cell_id_norm, latitude, longitude.
     All other columns are optional.
     """
-    content, sha256_hash, file_type = await validate_and_hash_upload(file)
-    header_row_index, delimiter = detect_header_row(content)
-    df = _load_dataframe(content, file_type, header_row_index, delimiter)
-
-    try:
-        rows, unmapped_columns = normalize_cell_site_rows(df)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=str(exc),
-        ) from exc
-
-    cell_ids = [row["cell_id_norm"] for row in rows]
-    existing_result = await db.execute(
-        select(CellSiteReference).where(CellSiteReference.cell_id_norm.in_(cell_ids))
-    )
-    existing_sites = {
-        site.cell_id_norm: site for site in existing_result.scalars().all()
-    }
-
     identity_fields = (
         "global_cell_id",
         "mcc",
@@ -1211,36 +1186,6 @@ async def import_cell_sites(
         "cell_number",
         "radio_technology",
     )
-    for row in rows:
-        existing = existing_sites.get(row["cell_id_norm"])
-        if existing is None:
-            continue
-        conflicts = [
-            field
-            for field in identity_fields
-            if getattr(existing, field) is not None
-            and row[field] is not None
-            and str(getattr(existing, field)).upper() != str(row[field]).upper()
-        ]
-        if conflicts:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"Cell identifier {row['cell_id_norm']!r} conflicts with the "
-                    "existing network identity; no records were changed."
-                ),
-            )
-
-    evidence_file = await write_to_vault(
-        content_bytes=content,
-        sha256_hash=sha256_hash,
-        original_filename=file.filename or "cell-site-reference",
-        case_id=str(case_id),
-        dataset_type="CELL_SITE",
-        uploaded_by=str(current_user.user_id),
-        db=db,
-    )
-
     fields = (
         "source_evidence_file_id",
         "global_cell_id",
@@ -1264,73 +1209,196 @@ async def import_cell_sites(
         "verification_status",
         "verified_date",
     )
-    for row in rows:
-        row["source_evidence_file_id"] = evidence_file.file_id
-        provided_fields = set(row["_provided_fields"])
-        existing = existing_sites.get(row["cell_id_norm"])
-        if existing is None:
-            if row["source_provenance"] is None:
-                row["source_provenance"] = f"UPLOAD_SHA256:{sha256_hash}"
-            db.add(
-                CellSiteReference(**{
-                    key: value for key, value in row.items()
-                    if key != "_provided_fields"
-                })
-            )
-            continue
-        existing.source_evidence_file_id = evidence_file.file_id
-        changed = any(
-            field in provided_fields
-            and row[field] is not None
-            and getattr(existing, field) != row[field]
-            for field in fields
-            if field not in {"source_evidence_file_id"}
+    temp_root = Path(settings.DUCKDB_PATH)
+    temp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix="trace-tel-cell-sites-",
+        dir=temp_root,
+    ) as temp_dir:
+        upload_path, sha256_hash, file_type = await validate_upload_to_path(
+            file,
+            temp_dir,
+            max_bytes=settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024,
         )
-        for field in fields:
-            if field == "source_evidence_file_id":
-                continue
-            value = row[field]
-            if field in provided_fields and value is not None:
-                setattr(existing, field, value)
-        if changed and "verification_status" not in provided_fields:
-            existing.verification_status = "UNVERIFIED"
-            existing.verified_date = None
-        if changed and "source_provenance" not in provided_fields:
-            existing.source_provenance = f"UPLOAD_SHA256:{sha256_hash}"
+        processing_path = upload_path
+        if file_type == "zip":
+            processing_path, file_type, _archive_member = (
+                extract_first_supported_zip_entry_to_path(upload_path, temp_dir)
+            )
+        header_row_index, delimiter = detect_header_row_from_path(
+            processing_path,
+            file_type,
+        )
+        source_headers = source_headers_from_path(
+            processing_path,
+            file_type,
+            header_row_index,
+            delimiter,
+        )
 
-    upserted = len(rows)
+        evidence_file: EvidenceFile | None = None
+        total_rows = 0
+        upserted = 0
+        unmapped_columns: list[str] = []
+        is_opencellid = False
+        try:
+            evidence_file = await write_to_vault_from_path(
+                source_path=upload_path,
+                sha256_hash=sha256_hash,
+                original_filename=file.filename or "cell-site-reference",
+                case_id=str(case_id),
+                dataset_type="CELL_SITE",
+                uploaded_by=str(current_user.user_id),
+                db=db,
+            )
 
-    await log_event(
-        db=db,
-        action_type="CELL_SITES_IMPORT",
-        outcome="SUCCESS",
-        actor_id=current_user.user_id,
-        actor_username=current_user.username,
-        actor_role=current_user.role,
-        target_resource=f"/api/v1/cases/{case_id}/cell-sites/import",
-        context={
-            "upserted_count": upserted,
-            "source_file_sha256": sha256_hash,
-            "evidence_file_id": str(evidence_file.file_id),
-            "unmapped_columns": unmapped_columns,
-            "data_license": (
-                "CC BY-SA 4.0"
-                if any("opencellid" in (row["source_provenance"] or "").lower() for row in rows)
-                else None
-            ),
-        },
-    )
-    await db.commit()
+            with DiskBackedDuplicateTracker(
+                Path(temp_dir) / "seen-cell-sites.sqlite3"
+            ) as duplicate_tracker:
+                for frame in iter_source_dataframes(
+                    processing_path,
+                    file_type,
+                    source_headers,
+                    header_row_index,
+                    delimiter,
+                    batch_rows=500,
+                ):
+                    if frame.is_empty():
+                        continue
+                    try:
+                        rows, batch_unmapped = normalize_cell_site_rows(
+                            frame,
+                            row_offset=total_rows,
+                            is_duplicate=lambda cell_id: duplicate_tracker.is_duplicate(
+                                hashlib.sha256(cell_id.encode("utf-8")).hexdigest()
+                            ),
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(status_code=422, detail=str(exc)) from exc
+                    if not total_rows:
+                        unmapped_columns = batch_unmapped
+                    total_rows += len(rows)
+                    cell_ids = [row["cell_id_norm"] for row in rows]
+                    existing_result = await db.execute(
+                        select(CellSiteReference).where(
+                            CellSiteReference.cell_id_norm.in_(cell_ids)
+                        )
+                    )
+                    existing_sites = {
+                        site.cell_id_norm: site
+                        for site in existing_result.scalars().all()
+                    }
+
+                    for row in rows:
+                        existing = existing_sites.get(row["cell_id_norm"])
+                        if existing is None:
+                            continue
+                        conflicts = [
+                            field
+                            for field in identity_fields
+                            if getattr(existing, field) is not None
+                            and row[field] is not None
+                            and str(getattr(existing, field)).upper()
+                            != str(row[field]).upper()
+                        ]
+                        if conflicts:
+                            raise HTTPException(
+                                status_code=409,
+                                detail=(
+                                    f"Cell identifier {row['cell_id_norm']!r} conflicts "
+                                    "with the existing network identity; no records "
+                                    "were changed."
+                                ),
+                            )
+
+                    for row in rows:
+                        row["source_evidence_file_id"] = evidence_file.file_id
+                        provided_fields = set(row["_provided_fields"])
+                        existing = existing_sites.get(row["cell_id_norm"])
+                        if existing is None:
+                            if row["source_provenance"] is None:
+                                row["source_provenance"] = (
+                                    f"UPLOAD_SHA256:{sha256_hash}"
+                                )
+                            db.add(
+                                CellSiteReference(**{
+                                    key: value
+                                    for key, value in row.items()
+                                    if key != "_provided_fields"
+                                })
+                            )
+                            continue
+                        existing.source_evidence_file_id = evidence_file.file_id
+                        changed = any(
+                            field in provided_fields
+                            and row[field] is not None
+                            and getattr(existing, field) != row[field]
+                            for field in fields
+                            if field != "source_evidence_file_id"
+                        )
+                        for field in fields:
+                            if field == "source_evidence_file_id":
+                                continue
+                            value = row[field]
+                            if field in provided_fields and value is not None:
+                                setattr(existing, field, value)
+                        if changed and "verification_status" not in provided_fields:
+                            existing.verification_status = "UNVERIFIED"
+                            existing.verified_date = None
+                        if changed and "source_provenance" not in provided_fields:
+                            existing.source_provenance = (
+                                f"UPLOAD_SHA256:{sha256_hash}"
+                            )
+                    upserted += len(rows)
+                    is_opencellid = is_opencellid or any(
+                        "opencellid" in (row["source_provenance"] or "").lower()
+                        for row in rows
+                    )
+                    await db.flush()
+                    db.expunge_all()
+
+            if total_rows == 0:
+                raise HTTPException(
+                    status_code=422,
+                    detail="The uploaded file contains no cell-site data rows.",
+                )
+
+            await log_event(
+                db=db,
+                action_type="CELL_SITES_IMPORT",
+                outcome="SUCCESS",
+                actor_id=current_user.user_id,
+                actor_username=current_user.username,
+                actor_role=current_user.role,
+                target_resource=f"/api/v1/cases/{case_id}/cell-sites/import",
+                context={
+                    "upserted_count": upserted,
+                    "source_file_sha256": sha256_hash,
+                    "evidence_file_id": str(evidence_file.file_id),
+                    "unmapped_columns": unmapped_columns,
+                    "data_license": "CC BY-SA 4.0" if is_opencellid else None,
+                },
+            )
+            await db.commit()
+        except Exception as exc:
+            try:
+                await db.rollback()
+            except Exception as rollback_error:
+                exc.add_note(f"Database rollback failed: {rollback_error}")
+            if evidence_file is not None:
+                try:
+                    Path(evidence_file.vault_storage_path).unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    exc.add_note(f"Vault cleanup failed: {cleanup_error}")
+            raise
+
+    assert evidence_file is not None
     return {
         "upserted": upserted,
         "evidence_file_id": str(evidence_file.file_id),
         "sha256_hash": sha256_hash,
         "unmapped_columns": unmapped_columns,
-        "attribution": (
-            OPENCELLID_ATTRIBUTION
-            if any("opencellid" in (row["source_provenance"] or "").lower() for row in rows)
-            else None
-        ),
+        "attribution": OPENCELLID_ATTRIBUTION if is_opencellid else None,
     }
 
 

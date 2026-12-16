@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
-from pathlib import Path
 from typing import Any
 import uuid
 
@@ -13,9 +12,11 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.db.models import EvidenceFile
-from app.ingestion.parquet_writer import read_parquet_file
+from app.ingestion.parquet_writer import (
+    get_parquet_paths_for_file,
+    read_parquet_file,
+)
 
 SUPPORTED_DATASETS = ("CDR", "IPDR", "TOWER")
 
@@ -36,13 +37,12 @@ async def load_case_dataset(
     evidence_files = result.scalars().all()
     frames: list[pl.DataFrame] = []
     for evidence_file in evidence_files:
-        parquet_path = (
-            Path(settings.DUCKDB_PATH)
-            / f"case_{case_id}"
-            / dataset_type.lower()
-            / f"{evidence_file.file_id}.parquet"
+        parquet_paths = get_parquet_paths_for_file(
+            str(case_id),
+            dataset_type,
+            str(evidence_file.file_id),
         )
-        if not parquet_path.is_file():
+        if not parquet_paths:
             raise HTTPException(
                 status_code=500,
                 detail=(
@@ -51,7 +51,10 @@ async def load_case_dataset(
                 ),
             )
         try:
-            frames.append(read_parquet_file(parquet_path, case_id))
+            frames.extend(
+                read_parquet_file(parquet_path, case_id)
+                for parquet_path in parquet_paths
+            )
         except Exception as exc:
             raise HTTPException(
                 status_code=500,

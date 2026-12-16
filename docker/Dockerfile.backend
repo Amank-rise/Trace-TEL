@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1.7
+
 # ============================================================================
 # TRACE-TEL Backend — Multi-stage Docker Build
 # Stage 1: Install Python dependencies in a clean build environment
@@ -7,46 +9,50 @@
 # ---------------------------------------------------------------------------
 # Stage 1 — dependency builder
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim AS builder
+FROM python:3.12-alpine AS builder
 
 WORKDIR /build
 
 # System packages needed to compile some Python wheels (e.g. psycopg2-binary,
 # weasyprint's cairo/pango bindings)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    libpq-dev \
-    libcairo2-dev \
-    libpango1.0-dev \
-    libgdk-pixbuf-2.0-dev \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache \
+    build-base \
+    postgresql-dev \
+    cairo-dev \
+    pango-dev \
+    gdk-pixbuf-dev \
     libffi-dev \
-    pkg-config \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+    pkgconf \
+    curl
 
 # Copy the backend package so setuptools can discover it while installing.
 COPY backend/pyproject.toml ./backend/pyproject.toml
 COPY backend/app/ ./backend/app/
 
+# DuckDB has no musllinux wheel, so cap native build parallelism for the Alpine image.
+ENV CMAKE_BUILD_PARALLEL_LEVEL=4
+
 # Install all project dependencies into an isolated prefix
-RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
-    && pip install --no-cache-dir ./backend
+RUN --mount=type=cache,id=trace-tel-backend-pip,target=/root/.cache/pip,sharing=locked \
+    pip install --upgrade pip 'setuptools>=78.1.1' wheel \
+    && pip install ./backend
 
 # ---------------------------------------------------------------------------
 # Stage 2 — runtime image
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim AS runtime
+FROM python:3.12-alpine AS runtime
 
-# Runtime system libraries required by WeasyPrint (Cairo, Pango, GDK-PixBuf)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libcairo2 \
-    libpango-1.0-0 \
-    libpangocairo-1.0-0 \
-    libgdk-pixbuf-2.0-0 \
-    libffi8 \
-    libglib2.0-0 \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+# Runtime system libraries required by WeasyPrint.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache \
+    cairo \
+    pango \
+    gdk-pixbuf \
+    libffi \
+    glib \
+    libpq \
+    curl
 
 WORKDIR /app
 
@@ -66,10 +72,11 @@ COPY backend/data/cell_site_reference_seed.csv ./data/cell_site_reference_seed.c
 # Create data directories expected by the application
 RUN mkdir -p /app/data/vault /app/data/analytical /app/data/reports /app/data/keys
 
-# Non-root user for security
-RUN useradd --create-home --shell /bin/bash tracetel \
+# Run the API and data-volume checks without root.
+RUN addgroup -S -g 1000 tracetel \
+    && adduser -S -D -u 1000 -h /home/tracetel -G tracetel tracetel \
     && chown -R tracetel:tracetel /app
-USER root
+USER tracetel
 
 EXPOSE 8000
 

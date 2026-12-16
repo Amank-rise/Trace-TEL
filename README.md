@@ -16,6 +16,8 @@ Uploaded source files are retained in the evidence vault and linked to normalize
 
 CDR, IPDR, and tower-observation imports support CSV and XLSX, common delimiters, and metadata rows before headers. The mapper recognizes known aliases across operator layouts; uncertain or competing matches are left unresolved rather than guessed. Confirmed parser templates preserve the header row, delimiter, exact source-column mappings, and an IANA timezone for naive timestamps; uploads using a template reject files missing saved source headers, while additional/unmapped columns remain unresolved. Explicit timestamp offsets are honored, while naive timestamps use the template timezone or default to India Standard Time. Subscriber numbers are normalized to Indian E.164, and duration, IP, port, byte-count, and cell-ID fields are validated while original uploaded rows remain available for trace-back.
 
+CSV and XLSX evidence is validated and hashed to disk, normalized in 10,000-row batches, and written as row-addressable Parquet parts; raw evidence is encrypted and integrity-checked as a stream. OpenCelliD/cell-site imports are applied in 500-row batches within one database transaction. Upload processing is serialized with other heavy forensic jobs and has a 15-minute processing deadline. `MAX_UPLOAD_SIZE_MB=500` is an input-byte ceiling, not a guarantee that every 500 MB file fits a particular deployment: adequate temporary/vault/Parquet disk space is required, XLSX shared-string tables can still consume memory, and legacy XLS files are limited to 8 MB (convert larger workbooks to XLSX or CSV). Large-scale capacity still needs testing against the deployment's actual files and storage.
+
 Cell-site reference imports require a cell identifier (or complete OpenCelliD network identity) and coordinates, validate network/sector values, and retain the original file as `CELL_SITE` evidence. OpenCelliD exports have no single cell-ID column, so TRACE-TEL builds an internal composite key from radio, MCC, MNC, area, and cell identifiers; this is a reference key, not an operator-issued CGI.
 
 **Key capabilities:**
@@ -34,7 +36,7 @@ Analytics are deterministic decision-support outputs, not proof or an autonomous
 
 ### Report artifact handling
 
-Reports are generated for an authorized case and recorded with the generating user, application version, manifest, and artifact SHA-256. Artifacts are written atomically under `REPORT_PATH` (Docker volume `/app/data/reports`); PostgreSQL protects report records from update/delete, and downloads verify the file hash before returning bytes. XLSX values are protected against spreadsheet-formula injection. PDF generation requires the native WeasyPrint runtime libraries; if unavailable, the API reports a generation error and does not create a report record.
+Reports are generated for an authorized case and recorded with the generating user, application version, manifest, and artifact SHA-256. Manifest contents remain server-side; report metadata exposes only whether signatures are available. Artifacts are written atomically under `REPORT_PATH` (Docker volume `/app/data/reports`); PostgreSQL protects report records from update/delete, and downloads verify the file hash before returning bytes. XLSX values are protected against spreadsheet-formula injection. PDF generation requires the native WeasyPrint runtime libraries; if unavailable, the API reports a generation error and does not create a report record.
 
 ---
 
@@ -54,12 +56,13 @@ cd trace-tel
 
 # 2. Create your environment file
 cp .env.example .env
-# Edit .env — set unique database credentials and a random 64-character JWT_SECRET.
+# Edit .env — set unique app, migration, and PostgreSQL admin passwords.
+# Generate JWT_SECRET with: python -c "import secrets; print(secrets.token_hex(32))"
 # For an empty database, also set INITIAL_ADMIN_PASSWORD (16+ characters with
 # lowercase, uppercase, numeric, and special characters). Keep AUTH_COOKIE_SECURE=false
 # only for loopback-only HTTP; use true when serving over HTTPS.
 
-# 3. Start the core services (the backend applies pending Alembic migrations before serving)
+# 3. Start the core services (a one-shot migration service runs before the API)
 cd docker
 docker compose --env-file ../.env up --build -d
 
@@ -71,7 +74,24 @@ curl http://localhost:8000/api/v1/health
 Back up existing databases before upgrading. An unversioned database created by
 older releases is not auto-stamped: review its schema and apply an explicit
 Alembic baseline before starting the migrated backend. Startup stops if the
-migration command fails.
+migration command fails. On a fresh Docker volume, the PostgreSQL init script
+creates a non-superuser migration owner and a restricted app role; the backend
+receives only the app connection, while the separate migration service receives
+the owner connection. For an existing Docker volume, first back it up and set
+the two role URLs/passwords in `.env`. Start only PostgreSQL with
+`docker compose --env-file ../.env stop backend frontend`, then start only
+PostgreSQL with `docker compose --env-file ../.env up -d postgres`, and run
+`docker compose --env-file ../.env exec -e POSTGRES_USER=<existing-admin-role> postgres sh /docker-entrypoint-initdb.d/10-init-app-role.sh`
+once, using the existing volume's PostgreSQL administrator role. Then start the
+full stack with the normal Compose command above. The script transfers
+administrator-owned application tables, sequences, and views to
+`tracetel_migrator`, then applies the restricted runtime grants.
+
+The backend runs as the unprivileged `tracetel` user (UID 1000). Its startup
+checks that the evidence, analytical, report, and signing-key volumes are
+owned and accessible by that user; fresh named volumes inherit the image's
+ownership. Back up and migrate ownership on volumes created by older
+root-running deployments before starting the updated backend.
 
 **Service ports after startup:**
 
@@ -92,10 +112,17 @@ migration command fails.
 - PostgreSQL 16 with PostGIS extension
 
 ```bash
-cp .env.example .env     # Edit JWT_SECRET and DATABASE_URL
+cp .env.example .env     # Edit database role URLs/passwords and JWT_SECRET
 chmod +x start_local.sh
 ./start_local.sh
 ```
+
+For bare-metal deployments, configure `DATABASE_URL` with the restricted
+`tracetel_app` role and `MIGRATION_DATABASE_URL` with the separate
+`tracetel_migrator` owner role. Apply the PostgreSQL role and default-privilege
+setup in `docker/init-app-role.sh` using a database administrator, then use the
+same two URLs in `.env`. Never use the administrator connection as the API
+runtime connection.
 
 ### Windows
 

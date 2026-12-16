@@ -139,10 +139,17 @@ def build_report_bytes(
     if report_type == "PDF":
         from weasyprint import HTML
 
-        return HTML(string=_render_pdf_html(manifest)).write_pdf()
+        return HTML(
+            string=_render_pdf_html(manifest),
+            url_fetcher=_deny_resource_fetch,
+        ).write_pdf()
     if report_type == "XLSX":
         return _render_xlsx(manifest)
     raise ValueError(f"Unsupported report type: {report_type}")
+
+
+def _deny_resource_fetch(url: str) -> dict[str, object]:
+    raise ValueError("External resource loading is disabled for PDF reports.")
 
 
 def write_report_atomic(

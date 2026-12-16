@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.audit import log_event
+from app.core.heavy_jobs import HeavyJobSlot, require_heavy_job_slot
 from app.core.crypto import decrypt_at_rest
 from app.core.report_signing import (
     canonical_json,
@@ -26,6 +27,7 @@ from app.core.rbac import (
     get_current_user,
     get_user_case_role,
     require_case_access,
+    require_case_role,
     require_min_role,
 )
 from app.db.models import Case, CorrelationFinding, EvidenceFile, Report, User
@@ -75,7 +77,8 @@ async def generate_case_report(
     case_id: uuid.UUID,
     body: ReportCreateRequest,
     current_user: User = Depends(require_min_role("INVESTIGATOR")),
-    _case_access: User = Depends(require_case_access),
+    _case_access: User = Depends(require_case_role("ANALYST")),
+    job_slot: HeavyJobSlot = Depends(require_heavy_job_slot),
     db: AsyncSession = Depends(get_db),
 ) -> ReportGenerateResponse:
     case_result = await db.execute(select(Case).where(Case.case_id == case_id))
@@ -143,7 +146,11 @@ async def generate_case_report(
         evidence_sha512=evidence_sha512,
     )
     try:
-        content = build_report_bytes(body.report_type, manifest)
+        content = await job_slot.run_sync(
+            build_report_bytes,
+            body.report_type,
+            manifest,
+        )
     except (ImportError, OSError) as exc:
         if body.report_type == "PDF":
             raise HTTPException(
@@ -217,13 +224,29 @@ async def generate_case_report(
         report_type=body.report_type,
         filter_snapshot_json=report.filter_snapshot_json,
         report_sha256=artifact_hash,
-        manifest_json=manifest,
+        has_digital_signature=isinstance(manifest.get("digital_signature"), dict),
+        has_artifact_signature=isinstance(manifest.get("artifact_signature"), dict),
         generated_by=current_user.user_id,
         app_version=settings.APP_VERSION,
         generated_at=generated_at,
         download_url=f"/api/v1/cases/{case_id}/reports/{report_id}/download",
     )
     return response
+
+
+def _report_response(report: Report) -> ReportResponse:
+    manifest = report.manifest_json or {}
+    response = ReportResponse.model_validate(report)
+    return response.model_copy(
+        update={
+            "has_digital_signature": isinstance(
+                manifest.get("digital_signature"), dict
+            ),
+            "has_artifact_signature": isinstance(
+                manifest.get("artifact_signature"), dict
+            ),
+        }
+    )
 
 
 @router.get("/{report_id}/verify-signature")
@@ -353,7 +376,7 @@ async def list_case_reports(
     )
     reports = list(result.scalars().all())
     await _audit_report_read(db, current_user, case_id, "REPORT_LIST_VIEWED")
-    return [ReportResponse.model_validate(report) for report in reports]
+    return [_report_response(report) for report in reports]
 
 
 @router.get("/{report_id}/download")

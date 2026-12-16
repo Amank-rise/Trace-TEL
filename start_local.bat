@@ -108,7 +108,7 @@ echo.
 
 REM Start backend
 cd /d "%SCRIPT_DIR%backend"
-start "TRACE-TEL Backend" cmd /k "call .venv\Scripts\activate.bat && uvicorn app.main:app --reload --port 8000 --host 127.0.0.1"
+start "TRACE-TEL Backend" cmd /k "call .venv\Scripts\activate.bat && uvicorn app.main:app --reload --port 8000 --host 127.0.0.1 --limit-concurrency 32 --timeout-keep-alive 5"
 
 REM Wait briefly for backend
 timeout /t 3 /nobreak >nul
