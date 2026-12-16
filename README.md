@@ -44,31 +44,81 @@ Reports are generated for an authorized case and recorded with the generating us
 
 ### Prerequisites
 - Docker ≥ 24.0 with Compose v2 (`docker compose` — not `docker-compose`)
+- Windows: Docker Desktop with the WSL 2 backend enabled
 - 8 GB RAM recommended
 - Optional: local `.mbtiles` data for the future map workflow (see [Map Tile Setup](#map-tile-setup))
 
-### Steps
+### 1. Clone the repository and create `.env`
+
+On Windows PowerShell:
+```powershell
+git clone https://github.com/Amank-rise/Trace-TEL.git
+Set-Location Trace-TEL
+Copy-Item .env.example .env
+```
+
+On Linux or macOS:
+```bash
+git clone https://github.com/Amank-rise/Trace-TEL.git
+cd Trace-TEL
+cp .env.example .env
+```
+
+Edit `.env` before starting Docker:
+
+- Replace all `CHANGE_ME` and `CHANGE_THIS` values. Choose unique values for
+  `POSTGRES_PASSWORD`, `APP_DATABASE_PASSWORD`, and
+  `MIGRATION_DATABASE_PASSWORD`. Keep the app and migration passwords in their
+  matching `DATABASE_URL_DOCKER` and `MIGRATION_DATABASE_URL_DOCKER` URLs.
+- Set `JWT_SECRET` to a random 64-character hexadecimal value. For example, if
+  Python is installed: `python -c "import secrets; print(secrets.token_hex(32))"`.
+- The template enables `ENCRYPT_AT_REST`. Set a separate random
+  `STORAGE_ENCRYPTION_KEY` (64 hexadecimal characters) and keep a secure backup
+  of it; without the key, encrypted evidence and reports cannot be recovered.
+- On a fresh database, set `INITIAL_ADMIN_PASSWORD` to a unique password with
+  at least 16 characters, including lowercase, uppercase, numeric, and special
+  characters. The initial login is username `admin`; there is no default
+  password.
+- The template sets `AUTH_COOKIE_SECURE=false` for loopback-only local HTTP.
+  Use HTTPS and set it to `true` when serving the application over HTTPS.
+
+Do not commit or share `.env`; it contains deployment credentials and keys.
+
+### 2. Build and start the services
+
+Run these commands from the repository root with Docker Desktop / Docker
+running. Compose builds the backend, frontend, and PostGIS images; the migration
+service completes before the API starts.
 
 ```bash
-# 1. Clone the repository
-git clone https://github.com/your-agency/trace-tel.git
-cd trace-tel
+docker compose --env-file .env -f docker/docker-compose.yml up --build -d
+docker compose --env-file .env -f docker/docker-compose.yml ps
+```
 
-# 2. Create your environment file
-cp .env.example .env
-# Edit .env — set unique app, migration, and PostgreSQL admin passwords.
-# Generate JWT_SECRET with: python -c "import secrets; print(secrets.token_hex(32))"
-# For an empty database, also set INITIAL_ADMIN_PASSWORD (16+ characters with
-# lowercase, uppercase, numeric, and special characters). Keep AUTH_COOKIE_SECURE=false
-# only for loopback-only HTTP; use true when serving over HTTPS.
+### 3. Check health and open the application
 
-# 3. Start the core services (a one-shot migration service runs before the API)
-cd docker
-docker compose --env-file ../.env up --build -d
+On Windows PowerShell:
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/health
+```
 
-# 4. Verify health
-curl http://localhost:8000/api/v1/health
-# → {"status":"ok","version":"1.0.0","mode":"AIR-GAPPED LOCAL"}
+On Linux or macOS:
+```bash
+curl http://127.0.0.1:8000/api/v1/health
+```
+
+Open the frontend at <http://127.0.0.1:3000> and sign in as `admin` using the
+`INITIAL_ADMIN_PASSWORD` set above. API documentation is disabled by default;
+set `EXPOSE_API_DOCS=true` in `.env` only when needed.
+
+For startup errors, inspect the service logs:
+```bash
+docker compose --env-file .env -f docker/docker-compose.yml logs --tail=100 migrate backend postgres
+```
+
+To stop the services without deleting case data:
+```bash
+docker compose --env-file .env -f docker/docker-compose.yml down
 ```
 
 Back up existing databases before upgrading. An unversioned database created by
@@ -78,10 +128,13 @@ migration command fails. On a fresh Docker volume, the PostgreSQL init script
 creates a non-superuser migration owner and a restricted app role; the backend
 receives only the app connection, while the separate migration service receives
 the owner connection. For an existing Docker volume, first back it up and set
-the two role URLs/passwords in `.env`. Start only PostgreSQL with
-`docker compose --env-file ../.env stop backend frontend`, then start only
-PostgreSQL with `docker compose --env-file ../.env up -d postgres`, and run
-`docker compose --env-file ../.env exec -e POSTGRES_USER=<existing-admin-role> postgres sh /docker-entrypoint-initdb.d/10-init-app-role.sh`
+the two role URLs/passwords in `.env`. From the repository root, stop the
+backend and frontend with
+`docker compose --env-file .env -f docker/docker-compose.yml stop backend frontend`,
+then start only PostgreSQL with
+`docker compose --env-file .env -f docker/docker-compose.yml up -d postgres`,
+and run
+`docker compose --env-file .env -f docker/docker-compose.yml exec -e POSTGRES_USER=YOUR_EXISTING_ADMIN_ROLE postgres sh /docker-entrypoint-initdb.d/10-init-app-role.sh`
 once, using the existing volume's PostgreSQL administrator role. Then start the
 full stack with the normal Compose command above. The script transfers
 administrator-owned application tables, sequences, and views to
@@ -98,7 +151,7 @@ root-running deployments before starting the updated backend.
 | Service | URL |
 |---|---|
 | Frontend (React) | http://127.0.0.1:3000 |
-| Backend API | http://127.0.0.1:8000/api/docs |
+| Backend health | http://127.0.0.1:8000/api/v1/health |
 | PostgreSQL | 127.0.0.1:5432 |
 | TileServer GL (optional `maps` profile) | http://127.0.0.1:8080 |
 
@@ -191,8 +244,8 @@ The **Tower Map** view already renders cell-site locations, azimuth/beamwidth co
 # Place a licensed local India-region .mbtiles file at:
 frontend/public/tiles/india.mbtiles
 
-# From the docker directory, explicitly start the optional map service:
-docker compose --env-file ../.env --profile maps up -d tileserver
+# From the repository root, explicitly start the optional map service:
+docker compose --env-file .env -f docker/docker-compose.yml --profile maps up -d tileserver
 ```
 
 The map service is excluded from the default startup and uses only the supplied
@@ -269,7 +322,7 @@ npx playwright test ../tests/playwright/
 | 6 — Correlation Engine | In progress | Five deterministic source-linked rules, triage filters, and analyst review APIs exist; live database concurrency testing remains |
 | 7 — Responsive UI | In progress | Split-screen radar login, tactical sidebar shell, drag-and-drop evidence & cell-site intake, Intel Studio (ECharts, Cytoscape, offline MapLibre GL, IMEI Tracker, tower-dump comparison, Compare), Correlation Triage, Case Logbook, Audit Chain UI, one-click demo loader, and report downloads are implemented; browser E2E acceptance testing remains |
 | 8 — Report Generator | In progress | Persisted PDF/XLSX artifacts, manifests, atomic storage, and hash-verified authorized downloads exist; live PostgreSQL and Docker PDF validation remain |
-| 9 — Test Suite | In progress | 134 backend tests pass; frontend TypeScript/Vite build passes; local PostgreSQL 16 migration, WeasyPrint PDF, and HTTP endpoints verified; Chrome interactive QA passed across all views; Playwright browser E2E, adversarial, and performance validation remain |
+| 9 — Test Suite | In progress | 171 backend tests pass; frontend TypeScript/Vite build passes; local PostgreSQL 16 migration, WeasyPrint PDF, and HTTP endpoints verified; Chrome interactive QA passed across all views; Playwright browser E2E, adversarial, and performance validation remain |
 | 10 — Documentation | In progress | Data caveats, report handling, and current implementation limits are documented; complete user and handover guides remain |
 
 ---
