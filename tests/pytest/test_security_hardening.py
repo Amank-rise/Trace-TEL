@@ -15,6 +15,7 @@ import pytest
 import pytest_asyncio
 import jwt as pyjwt
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import settings
@@ -28,7 +29,7 @@ from app.core.security import (
 )
 from fastapi import HTTPException
 from app.db.base import Base
-from app.db.models import Case, CaseMember, CorrelationFinding, Report, User
+from app.db.models import Case, CaseMember, CorrelationFinding, EvidenceFile, Report, User
 from app.ingestion.parquet_writer import read_parquet_file, write_parquet
 from app.ingestion.vault_writer import read_vault_bytes, write_to_vault
 from app.reports.service import write_report_atomic
@@ -913,3 +914,105 @@ async def test_totp_mfa_enrollment_login_and_disable(
     disable_resp = await sec_client.post("/api/v1/auth/mfa/disable", json={"code": valid_code})
     assert disable_resp.status_code == 200
     assert disable_resp.json()["enabled"] is False
+
+
+async def _create_upload_case_and_login(
+    sec_client: AsyncClient,
+    case_prefix: str,
+) -> uuid.UUID:
+    username = f"uploader_{uuid.uuid4().hex[:8]}"
+    password = "UploadPass!2026"
+    user_id = uuid.uuid4()
+    case_id = uuid.uuid4()
+    async with _session_factory() as db:
+        db.add(
+            User(
+                user_id=user_id,
+                username=username,
+                password_hash=hash_password(password),
+                role="INVESTIGATOR",
+                is_active=True,
+                failed_attempts=0,
+            )
+        )
+        db.add(
+            Case(
+                case_id=case_id,
+                case_number=f"{case_prefix}-{uuid.uuid4().hex[:8]}",
+                title=f"{case_prefix} upload test",
+                status="OPEN",
+                created_by=user_id,
+            )
+        )
+        await db.flush()
+        db.add(CaseMember(case_id=case_id, user_id=user_id, case_role="ANALYST"))
+        await db.commit()
+
+    login = await sec_client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": password},
+    )
+    assert login.status_code == 200
+    return case_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dataset_type", ["CDR", "IPDR", "TOWER"])
+async def test_upload_rejects_non_telecom_csv_without_persisting(
+    sec_client: AsyncClient,
+    tmp_path,
+    monkeypatch,
+    dataset_type: str,
+):
+    vault_dir = tmp_path / "vault"
+    duckdb_dir = tmp_path / "analytical"
+    monkeypatch.setattr(settings, "VAULT_PATH", str(vault_dir))
+    monkeypatch.setattr(settings, "DUCKDB_PATH", str(duckdb_dir))
+    monkeypatch.setattr(settings, "ENCRYPT_AT_REST", True)
+
+    case_id = await _create_upload_case_and_login(sec_client, "NON-TELECOM")
+    nba_csv = (
+        b"Name,Team,Number,Position,Age,Height,Weight,College,Salary\n"
+        b"Avery Bradley,Boston Celtics,0,PG,25,6-2,180,Texas,7730337\n"
+        b"Jae Crowder,Boston Celtics,99,SF,25,6-6,235,Marquette,6796117\n"
+    )
+
+    response = await sec_client.post(
+        f"/api/v1/cases/{case_id}/evidence/upload",
+        data={"dataset_type": dataset_type},
+        files={"file": ("nba.csv", nba_csv, "text/csv")},
+    )
+    assert response.status_code == 422, response.text
+    assert f"valid {dataset_type} telecom evidence" in response.json()["detail"]
+
+    async with _session_factory() as db:
+        evidence_rows = (
+            await db.execute(select(EvidenceFile).where(EvidenceFile.case_id == case_id))
+        ).scalars().all()
+    assert evidence_rows == []
+    assert not any(vault_dir.rglob("*"))
+    parquet_dir = duckdb_dir / f"case_{case_id}"
+    assert not parquet_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_upload_allows_unrecognized_headers_with_telecom_values(
+    sec_client: AsyncClient, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "VAULT_PATH", str(tmp_path / "vault"))
+    monkeypatch.setattr(settings, "DUCKDB_PATH", str(tmp_path / "analytical"))
+    monkeypatch.setattr(settings, "ENCRYPT_AT_REST", True)
+
+    case_id = await _create_upload_case_and_login(sec_client, "REVIEW-MAP")
+    unmapped_cdr = (
+        b"ColA,ColB,ColC,ColD\n"
+        b"+919876543210,+919811112222,2026-12-14 10:15:00,404-11-9988-77665\n"
+    )
+
+    response = await sec_client.post(
+        f"/api/v1/cases/{case_id}/evidence/upload",
+        data={"dataset_type": "CDR"},
+        files={"file": ("operator-unknown-headers.csv", unmapped_cdr, "text/csv")},
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["quality_summary"]["total_rows"] == 1

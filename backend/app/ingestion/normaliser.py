@@ -776,3 +776,80 @@ def compute_quality_summary(
         "flag_counts": flag_counts,
         "sample_errors": sample_errors,
     }
+
+
+def _is_plausible_timestamp_sample(raw: str, default_timezone: str) -> bool:
+    """Return True when a raw cell looks like a formatted date/time or realistic 2005–2040 epoch."""
+    if any(sep in raw for sep in ("-", "/", ":", "T")):
+        return normalise_timestamp(raw, default_timezone=default_timezone)[0] is not None
+    if re.fullmatch(r"\d{10}|\d{13}", raw):
+        dt, _, _ = normalise_timestamp(raw, default_timezone=default_timezone)
+        return dt is not None and 2005 <= dt.year <= 2040
+    return False
+
+
+def _sample_telecom_signals(
+    sample_rows: list[dict[str, object]],
+    default_timezone: str,
+) -> dict[str, bool]:
+    """Detect whether sample raw rows contain telecom identifiers, IPs, or timestamps."""
+    signals = {"msisdn": False, "timestamp": False, "ip": False}
+    for row in sample_rows:
+        for raw in row.values():
+            if not _has_value(raw):
+                continue
+            value = str(raw).strip()
+            if not signals["msisdn"] and normalise_msisdn(value)[1]:
+                signals["msisdn"] = True
+            if not signals["timestamp"] and _is_plausible_timestamp_sample(value, default_timezone):
+                signals["timestamp"] = True
+            if not signals["ip"] and _normalise_ip_address(value)[1]:
+                signals["ip"] = True
+            if all(signals.values()):
+                return signals
+    return signals
+
+
+def validate_telecom_content_relevance(
+    dataset_type: str,
+    column_mappings: list[ColumnMapping],
+    quality_summary: dict,
+    sample_rows: list[dict[str, object]],
+    default_timezone: str = _DEFAULT_TIMEZONE,
+) -> None:
+    """
+    Reject non-telecom spreadsheets before storing them in the evidence vault.
+
+    Files with at least one valid normalized row, at least two mapped mandatory
+    dataset headers, or telecom-shaped sample values (preserving manual column
+    mapping for genuine operator exports) are accepted.
+    """
+    if quality_summary.get("valid_rows", 0) > 0:
+        return
+
+    dataset_key = dataset_type.upper()
+    mandatory_fields = _MANDATORY_FIELDS.get(dataset_key, [])
+    mapped_fields = {m.canonical_field for m in column_mappings if m.canonical_field}
+    mapped_mandatory_count = sum(1 for field in mandatory_fields if field in mapped_fields)
+    if mapped_mandatory_count >= 2:
+        return
+
+    signals = _sample_telecom_signals(sample_rows, default_timezone)
+    has_telecom_evidence = (
+        signals["ip"] and (signals["timestamp"] or signals["msisdn"])
+        if dataset_key == "IPDR"
+        else signals["msisdn"] and signals["timestamp"]
+    )
+    if has_telecom_evidence:
+        return
+
+    expected_summary = {
+        "CDR": "caller/callee MSISDNs (or CDR party headers) and call timestamps",
+        "IPDR": "subscriber IP addresses alongside session timestamps or MSISDNs",
+        "TOWER": "subscriber MSISDNs and event timestamps",
+    }.get(dataset_key, "telecom records")
+    raise ValueError(
+        f"Uploaded file does not appear to contain valid {dataset_key} telecom evidence "
+        f"(0 valid records, missing mandatory {dataset_key} columns, and no recognizable "
+        f"{expected_summary} found in sample rows)."
+    )

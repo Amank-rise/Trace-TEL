@@ -52,7 +52,10 @@ from app.ingestion.file_validator import (
 )
 from app.ingestion.cell_site import normalize_cell_site_rows
 from app.ingestion.fuzzy_mapper import ColumnMapping, canonical_fields, map_columns
-from app.ingestion.normaliser import normalise_dataframe
+from app.ingestion.normaliser import (
+    normalise_dataframe,
+    validate_telecom_content_relevance,
+)
 from app.ingestion.parquet_writer import (
     get_parquet_paths_for_file,
     read_parquet_file,
@@ -397,6 +400,18 @@ async def upload_evidence(
             if exc.status_code == 504:
                 defer_temp_cleanup = True
             raise
+
+        if parser_template is None:
+            try:
+                validate_telecom_content_relevance(
+                    dataset_type=dataset_type,
+                    column_mappings=column_mappings,
+                    quality_summary=quality_summary,
+                    sample_rows=sample_rows,
+                    default_timezone=timezone_default,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         parts_directory = (
             Path(settings.DUCKDB_PATH)
