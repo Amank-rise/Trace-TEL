@@ -44,6 +44,7 @@ import {
   Smartphone,
   Sun,
   UploadCloud,
+  UserCheck,
   X,
 } from 'lucide-react';
 import {
@@ -96,6 +97,7 @@ import { MfaSetupModal } from './components/MfaSetupModal';
 import { NetworkGraphPanel } from './components/NetworkGraphPanel';
 import { QualityReportModal } from './components/QualityReportModal';
 import { RawFileViewerModal } from './components/RawFileViewerModal';
+import { SuspectProfilePanel } from './components/SuspectProfilePanel';
 import { ImeiTrackerPanel } from './components/ImeiTrackerPanel';
 import { buildTimeRangeParams, TimeRangeInputs } from './components/TimeRangeInputs';
 import { TowerCommonDumpsPanel } from './components/TowerCommonDumpsPanel';
@@ -103,6 +105,7 @@ import { TowerCommonDumpsPanel } from './components/TowerCommonDumpsPanel';
 type CaseTab = 'evidence' | 'analytics' | 'findings' | 'notes' | 'reports';
 type AnalyticsView =
   | 'summary'
+  | 'suspect'
   | 'charts'
   | 'graph'
   | 'map'
@@ -459,6 +462,7 @@ function SidebarNav({
                 {(
                   [
                     ['summary', 'Case Summary', <Database key="s" className="h-3.5 w-3.5" />],
+                    ['suspect', 'Suspect 360°', <UserCheck key="su" className="h-3.5 w-3.5" />],
                     ['charts', 'Charts & Patterns', <Activity key="c" className="h-3.5 w-3.5" />],
                     ['graph', 'Link Graph', <Network key="g" className="h-3.5 w-3.5" />],
                     ['map', 'Tower Map', <MapPin key="m" className="h-3.5 w-3.5" />],
@@ -564,7 +568,7 @@ function TopCommandBar({
   function jumpToSubscriber(event: FormEvent) {
     event.preventDefault();
     if (!activeCaseId || !quickQuery.trim()) return;
-    navigate(`/cases/${activeCaseId}?tab=analytics&view=timeline&sub=${encodeURIComponent(quickQuery.trim())}`);
+    navigate(`/cases/${activeCaseId}?tab=analytics&view=suspect&sub=${encodeURIComponent(quickQuery.trim())}`);
     setQuickQuery('');
   }
 
@@ -927,7 +931,7 @@ function CaseDetailPage({ profile }: { profile: UserProfile }) {
         <AnalyticsPanel
           caseId={caseId}
           view={viewParam}
-          onChangeView={(nextView) => setTab('analytics', nextView, subParam)}
+          onChangeView={(nextView, nextSub) => setTab('analytics', nextView, nextSub ?? subParam)}
           initialSubscriber={subParam}
         />
       )}
@@ -1408,7 +1412,7 @@ function AnalyticsPanel({
 }: {
   caseId: string;
   view: AnalyticsView;
-  onChangeView: (view: AnalyticsView) => void;
+  onChangeView: (view: AnalyticsView, nextSubscriber?: string) => void;
   initialSubscriber?: string;
 }) {
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
@@ -1492,6 +1496,7 @@ function AnalyticsPanel({
 
   const visualTabs = [
     ['summary', 'Case summary', <Database key="s" className="h-3.5 w-3.5" />],
+    ['suspect', 'Suspect 360°', <UserCheck key="su" className="h-3.5 w-3.5" />],
     ['charts', 'Charts & patterns', <Activity key="ch" className="h-3.5 w-3.5" />],
     ['graph', 'Link graph', <Network key="g" className="h-3.5 w-3.5" />],
     ['map', 'Tower map', <MapPin key="m" className="h-3.5 w-3.5" />],
@@ -1560,6 +1565,17 @@ function AnalyticsPanel({
 
       {view === 'imei' ? (
         <ImeiTrackerPanel caseId={caseId} />
+      ) : view === 'suspect' ? (
+        <SuspectProfilePanel
+          caseId={caseId}
+          initialSubscriber={subscriber}
+          initialStartTime={startTime}
+          initialEndTime={endTime}
+          onOpenView={(nextView, sub) => {
+            setSubscriber(sub);
+            onChangeView(nextView, sub);
+          }}
+        />
       ) : view === 'charts' ? (
         <AnalyticsCharts
           caseId={caseId}
@@ -1572,7 +1588,7 @@ function AnalyticsPanel({
           }}
           onInspectSubscriber={(sub) => {
             setSubscriber(sub);
-            onChangeView('timeline');
+            onChangeView('suspect', sub);
           }}
         />
       ) : view === 'graph' ? (
@@ -1797,16 +1813,19 @@ function FindingsPanel({ caseId, canReview }: { caseId: string; canReview: boole
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  async function reload() {
+  async function reload(nextRule = ruleFilter, nextStatus = statusFilter) {
     try {
-      const { data } = await apiClient.get<FindingsPage>(`/cases/${caseId}/analytics/findings`, { params: { page: 1, page_size: 100 } });
+      const params: Record<string, string | number> = { page: 1, page_size: 100 };
+      if (nextRule !== 'ALL') params.rule_code = nextRule;
+      if (nextStatus !== 'ALL') params.analyst_status = nextStatus;
+      const { data } = await apiClient.get<FindingsPage>(`/cases/${caseId}/analytics/findings`, { params });
       setPage(data);
     } catch (requestError) {
       setError(errorMessage(requestError));
     }
   }
 
-  useEffect(() => { void reload(); }, [caseId]);
+  useEffect(() => { void reload(ruleFilter, statusFilter); }, [caseId, ruleFilter, statusFilter]);
 
   async function runCorrelations() {
     setBusy(true);
@@ -1839,12 +1858,18 @@ function FindingsPanel({ caseId, canReview }: { caseId: string; canReview: boole
   }
 
   const items = page?.items ?? [];
-  const rules = useMemo(() => Array.from(new Set(items.map((i) => i.rule_code))), [items]);
-  const filtered = items.filter((item) => {
-    if (ruleFilter !== 'ALL' && item.rule_code !== ruleFilter) return false;
-    if (statusFilter !== 'ALL' && item.analyst_status !== statusFilter) return false;
-    return true;
-  });
+  const rules = useMemo(() => {
+    const defaults = [
+      'IMPOSSIBLE_TRAVEL',
+      'SIM_SWAP_CANDIDATE',
+      'CDR_TOWER_SYNC',
+      'CDR_IPDR_BURST',
+      'CO_LOCATION',
+      'COMMON_CONTACT_BRIDGE',
+    ];
+    return Array.from(new Set([...defaults, ...items.map((i) => i.rule_code)]));
+  }, [items]);
+  const filtered = items;
 
   return (
     <div className="space-y-5">
@@ -1871,7 +1896,7 @@ function FindingsPanel({ caseId, canReview }: { caseId: string; canReview: boole
           </button>
         </div>
 
-        {items.length > 0 && (
+        {((page?.total ?? 0) > 0 || ruleFilter !== 'ALL' || statusFilter !== 'ALL') && (
           <div className="flex flex-wrap items-center gap-3 border-y border-slate-200/70 py-3 text-xs dark:border-slate-800">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="font-mono text-[10px] uppercase text-slate-500">Rule:</span>
@@ -1944,7 +1969,13 @@ function FindingCard({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="rounded bg-cyan-500/15 px-2 py-0.5 font-mono text-[11px] font-bold text-cyan-700 dark:text-cyan-300">
+            <span
+              className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
+                finding.rule_code === 'IMPOSSIBLE_TRAVEL'
+                  ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                  : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+              }`}
+            >
               {finding.rule_code}
             </span>
             {finding.time_delta_sec !== null && (

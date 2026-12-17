@@ -265,6 +265,7 @@ async def generate_demo_case(
             ef.valid_rows = quality["valid_rows"]
             ef.duplicate_rows = quality["duplicate_rows"]
             ef.error_rows = quality["error_rows"]
+            ef.quality_report_json = quality
 
         seed_csv = _BACKEND_ROOT / "data" / "cell_site_reference_seed.csv"
         if seed_csv.is_file():

@@ -11,6 +11,7 @@ from app.analytics.service import (
     build_insights,
     build_imei_tracker,
     build_link_graph,
+    build_suspect_profile,
     build_timeline,
     build_trajectory,
     compare_subscribers,
@@ -851,3 +852,156 @@ def test_insights_and_link_graph_respect_time_range_filter():
     assert "SUB:LATE" not in node_ids
     assert "IP:1.1.1.1" in node_ids
     assert "IP:8.8.8.8" not in node_ids
+
+
+def test_impossible_travel_flags_distant_fast_jumps_and_ignores_short_hops():
+    cell_sites = [
+        {"cell_id_norm": "CELL_DEL", "latitude": 28.6280, "longitude": 77.2190},
+        {"cell_id_norm": "CELL_NOI", "latitude": 28.5355, "longitude": 77.3910},  # ~19.7 km
+        {"cell_id_norm": "CELL_MUM", "latitude": 19.0760, "longitude": 72.8777},  # ~1,148 km
+    ]
+    datasets = {
+        "CDR": pl.DataFrame(),
+        "IPDR": pl.DataFrame(),
+        "TOWER": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "+919876543210",
+                    "cell_id_norm": "CELL_DEL",
+                    "event_time_utc": "2024-11-15T10:00:00+00:00",
+                    "validation_flags": [],
+                    "file_id": "t-1",
+                    "source_row_num": 1,
+                },
+                {
+                    "subscriber_id_norm": "+919876543210",
+                    "cell_id_norm": "CELL_NOI",
+                    "event_time_utc": "2024-11-15T10:01:00+00:00",  # < 30 km threshold
+                    "validation_flags": [],
+                    "file_id": "t-1",
+                    "source_row_num": 2,
+                },
+                {
+                    "subscriber_id_norm": "+919876543210",
+                    "cell_id_norm": "CELL_MUM",
+                    "event_time_utc": "2024-11-15T10:25:00+00:00",  # > 1,100 km in 24 min
+                    "validation_flags": [],
+                    "file_id": "t-1",
+                    "source_row_num": 3,
+                },
+            ]
+        ),
+    }
+
+    findings, _ = generate_candidate_findings(datasets, cell_sites=cell_sites)
+    travel = [f for f in findings if f["rule_code"] == "IMPOSSIBLE_TRAVEL"]
+    assert len(travel) == 1
+    assert travel[0]["primary_entity"] == "+919876543210"
+    assert "CELL_NOI->CELL_MUM" in travel[0]["secondary_entity"]
+    assert travel[0]["source_refs_json"]["source_ref_count"] == 2
+
+
+def test_suspect_profile_infers_night_day_base_and_masks_shared_imeis():
+    from app.core.privacy import mask_analytics_data
+
+    cell_sites = [
+        {
+            "cell_id_norm": "CELL_HOME",
+            "latitude": 28.5420,
+            "longitude": 77.4010,
+            "operator": "Jio",
+            "site_address": "Sector 62 Noida",
+            "verification_status": "VERIFIED",
+        },
+        {
+            "cell_id_norm": "CELL_WORK",
+            "latitude": 28.6280,
+            "longitude": 77.2190,
+            "operator": "Airtel",
+            "site_address": "Connaught Place Delhi",
+            "verification_status": "VERIFIED",
+        },
+    ]
+    datasets = {
+        "CDR": pl.DataFrame(
+            [
+                {
+                    "a_party_norm": "+919876543210",
+                    "b_party_norm": "+919811112222",
+                    "imei_norm": "356938035643809",
+                    "first_cell_id_norm": "CELL_HOME",
+                    "start_time_utc": "2024-11-15T18:00:00+00:00",  # 23:30 IST (Night)
+                    "duration_sec": 60,
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 1,
+                },
+                {
+                    "a_party_norm": "+919876543210",
+                    "b_party_norm": "+919811112222",
+                    "imei_norm": "356938035643809",
+                    "first_cell_id_norm": "CELL_WORK",
+                    "start_time_utc": "2024-11-16T06:00:00+00:00",  # 11:30 IST (Day)
+                    "duration_sec": 45,
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 2,
+                },
+                {
+                    "a_party_norm": "+919999000011",
+                    "b_party_norm": "+919811112222",
+                    "imei_norm": "356938035643809",
+                    "first_cell_id_norm": "CELL_WORK",
+                    "start_time_utc": "2024-11-16T07:00:00+00:00",
+                    "duration_sec": 15,
+                    "validation_flags": [],
+                    "file_id": "cdr-1",
+                    "source_row_num": 3,
+                },
+            ]
+        ),
+        "IPDR": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "+919876543210",
+                    "imei_norm": "356938035643809",
+                    "cell_id_norm": "CELL_HOME",
+                    "dst_ip": "142.250.193.14",
+                    "dst_port": 443,
+                    "protocol": "UDP",
+                    "bytes_uplink": 2000,
+                    "bytes_downlink": 5000,
+                    "session_start_utc": "2024-11-15T18:10:00+00:00",  # 23:40 IST (Night)
+                    "validation_flags": [],
+                    "file_id": "ipdr-1",
+                    "source_row_num": 1,
+                }
+            ]
+        ),
+        "TOWER": pl.DataFrame(
+            [
+                {
+                    "subscriber_id_norm": "+919876543210",
+                    "imei_norm": "356938035643809",
+                    "cell_id_norm": "CELL_WORK",
+                    "event_time_utc": "2024-11-16T07:15:00+00:00",  # 12:45 IST (Day)
+                    "validation_flags": [],
+                    "file_id": "tower-1",
+                    "source_row_num": 1,
+                }
+            ]
+        ),
+    }
+
+    profile = build_suspect_profile(datasets, cell_sites=cell_sites, subscriber_id="+919876543210")
+    assert profile["night_base"]["primary_tower"]["cell_id"] == "CELL_HOME"
+    assert profile["night_base"]["primary_tower"]["share_pct"] == 100.0
+    assert profile["day_base"]["primary_tower"]["cell_id"] == "CELL_WORK"
+    assert profile["imeis"][0]["imei"] == "356938035643809"
+    assert profile["imeis"][0]["shared_with_subscribers"] == ["+919999000011"]
+    assert profile["top_contacts"][0]["contact"] == "+919811112222"
+    assert profile["top_ipdr_destinations"][0]["dst_ip"] == "142.250.193.14"
+
+    masked = mask_analytics_data(profile, mask=True)
+    assert masked["subscriber_id"] != "+919876543210"
+    assert masked["imeis"][0]["shared_with_subscribers"] != ["+919999000011"]

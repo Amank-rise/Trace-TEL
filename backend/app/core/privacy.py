@@ -101,7 +101,7 @@ def mask_analytics_data(obj: Any, mask: bool = True) -> Any:
                 result[key] = mask_imei(value)
             elif key in _IP_KEYS and isinstance(value, str):
                 result[key] = mask_ip(value)
-            elif key == "subscribers" and isinstance(value, list):
+            elif key in ("subscribers", "shared_with_subscribers") and isinstance(value, list):
                 result[key] = [
                     mask_msisdn(item) if isinstance(item, str) else item
                     for item in value

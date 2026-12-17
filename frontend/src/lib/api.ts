@@ -516,4 +516,73 @@ export interface DemoGenerateResult {
   record_counts: Record<string, number>;
 }
 
+export interface RoutineTowerCandidate {
+  cell_id: string;
+  hit_count: number;
+  share_pct: number;
+  operator: string | null;
+  site_address: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  verification_status: string | null;
+  source_refs: SourceRef[];
+}
+
+export interface RoutineBaseSummary {
+  window_label: string;
+  total_hits: number;
+  primary_tower: RoutineTowerCandidate | null;
+  top_towers: RoutineTowerCandidate[];
+}
+
+export interface SuspectProfileResult {
+  subscriber_id: string;
+  summary: {
+    cdr_count: number;
+    ipdr_count: number;
+    tower_count: number;
+    unique_contacts: number;
+    unique_cells: number;
+    imei_count: number;
+    night_cdr_share_pct: number;
+    first_seen_utc: string | null;
+    last_seen_utc: string | null;
+  };
+  night_base: RoutineBaseSummary;
+  day_base: RoutineBaseSummary;
+  imeis: Array<{
+    imei: string;
+    shared_with_subscribers: string[];
+    source_refs: SourceRef[];
+  }>;
+  top_contacts: Array<{
+    contact: string;
+    call_count: number;
+    total_duration_sec: number;
+    source_refs: SourceRef[];
+  }>;
+  top_ipdr_destinations: Array<{
+    dst_ip: string;
+    dst_port: number | null;
+    protocol: string;
+    session_count: number;
+    bytes_uplink: number;
+    bytes_downlink: number;
+    source_refs: SourceRef[];
+  }>;
+  silent_periods: InsightsResult['silent_periods'];
+  short_duration_bursts: InsightsResult['short_duration_bursts'];
+  correlation_alerts: Array<{
+    finding_id: string;
+    rule_code: string;
+    rule_description: string | null;
+    primary_entity: string | null;
+    secondary_entity: string | null;
+    time_delta_sec: number | null;
+    analyst_status: string;
+    confidence_note: string | null;
+  }>;
+  limitations: string[];
+}
+
 export const apiClient = api;

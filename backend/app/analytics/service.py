@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
+import math
 from typing import Any
 import uuid
 
@@ -807,6 +808,33 @@ def tower_observations(
     return observations[:limit], len(observations)
 
 
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Return great-circle distance in kilometers between two WGS84 coordinates."""
+    r_km = 6371.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lon2 - lon1)
+    a = (
+        math.sin(d_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
+    )
+    return 2.0 * r_km * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _site_coordinate_map(cell_sites: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    """Index cell sites that have usable latitude and longitude coordinates."""
+    if not cell_sites:
+        return {}
+    return {
+        site["cell_id_norm"]: site
+        for site in cell_sites
+        if site.get("cell_id_norm")
+        and site.get("latitude") is not None
+        and site.get("longitude") is not None
+    }
+
+
 def generate_candidate_findings(
     datasets: dict[str, pl.DataFrame],
     window_seconds: int = 300,
@@ -814,6 +842,7 @@ def generate_candidate_findings(
     end_utc: datetime | None = None,
     max_records: int = 10_000,
     max_findings: int = 5_000,
+    cell_sites: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Generate bounded, deterministic investigative leads with source references."""
     filtered: dict[str, list[dict[str, Any]]] = {}
@@ -1049,6 +1078,76 @@ def generate_candidate_findings(
                 None,
                 "A shared recorded contact does not establish a relationship or coordination between subscribers.",
             )
+
+    site_map = _site_coordinate_map(cell_sites)
+    if site_map:
+        subscriber_hits: dict[str, list[tuple[datetime, str, float, float, dict[str, Any]]]] = defaultdict(list)
+        for row in tower_rows:
+            sub = _optional_str(row.get("subscriber_id_norm"))
+            cell = _optional_str(row.get("cell_id_norm"))
+            site = site_map.get(cell) if cell else None
+            if sub and site is not None:
+                subscriber_hits[sub].append(
+                    (
+                        row["_event_time"],
+                        cell,
+                        float(site["latitude"]),
+                        float(site["longitude"]),
+                        _source_ref(row),
+                    )
+                )
+        for row in cdr_rows:
+            sub = _optional_str(row.get("a_party_norm"))
+            cell = _optional_str(row.get("first_cell_id_norm"))
+            site = site_map.get(cell) if cell else None
+            if sub and site is not None:
+                subscriber_hits[sub].append(
+                    (
+                        row["_event_time"],
+                        cell,
+                        float(site["latitude"]),
+                        float(site["longitude"]),
+                        _source_ref(row),
+                    )
+                )
+
+        min_displacement_km = 30.0
+        max_plausible_kmh = 250.0
+        for sub, hits in subscriber_hits.items():
+            if len(hits) < 2:
+                continue
+            hits.sort(key=lambda item: item[0])
+            for prev_hit, curr_hit in zip(hits, hits[1:]):
+                prev_time, prev_cell, prev_lat, prev_lon, prev_ref = prev_hit
+                curr_time, curr_cell, curr_lat, curr_lon, curr_ref = curr_hit
+                if prev_cell == curr_cell:
+                    continue
+                count_comparison()
+                distance_km = _haversine_km(prev_lat, prev_lon, curr_lat, curr_lon)
+                if distance_km < min_displacement_km:
+                    continue
+                delta_sec = max(0, int((curr_time - prev_time).total_seconds()))
+                effective_sec = max(delta_sec, 1)
+                speed_kmh = distance_km / (effective_sec / 3600.0)
+                if speed_kmh <= max_plausible_kmh:
+                    continue
+                duration_label = f"{delta_sec // 60}m {delta_sec % 60}s" if delta_sec >= 60 else f"{delta_sec}s"
+                add_finding(
+                    "IMPOSSIBLE_TRAVEL",
+                    (
+                        f"Tower displacement of {distance_km:.1f} km in {duration_label} "
+                        f"(~{speed_kmh:.0f} km/h) exceeds plausible ground travel speed."
+                    ),
+                    sub,
+                    f"{prev_cell}->{curr_cell}|{speed_kmh:.0f}kmh/{distance_km:.1f}km",
+                    [prev_ref, curr_ref],
+                    delta_sec,
+                    (
+                        f"Straight-line tower distance ({distance_km:.1f} km in {duration_label}, "
+                        f"~{speed_kmh:.0f} km/h) suggests possible cloned SIM, shared hardware, "
+                        "air travel, or source timestamp/timezone discrepancy."
+                    ),
+                )
 
     return list(findings.values()), {
         "processed_records": processed_records,
@@ -1744,5 +1843,241 @@ def build_trajectory(
         "limitations": [
             "Cell-site coordinates represent tower/sector coverage estimates, NOT precise device GPS locations.",
             "Signal handovers, terrain, and network load can cause a device to connect to non-closest towers.",
+        ],
+    }
+
+
+def _summarize_routine_base(
+    cell_counts: Counter[str],
+    cell_refs: dict[str, list[dict[str, Any]]],
+    site_map: dict[str, dict[str, Any]],
+    window_label: str,
+) -> dict[str, Any]:
+    """Summarize the dominant tower and top alternatives inside a routine IST time window."""
+    total_hits = sum(cell_counts.values())
+    ranked = sorted(cell_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    candidates = []
+    for cell_id, hit_count in ranked[:3]:
+        site = site_map.get(cell_id, {})
+        candidates.append(
+            {
+                "cell_id": cell_id,
+                "hit_count": hit_count,
+                "share_pct": round((hit_count / total_hits) * 100.0, 1) if total_hits else 0.0,
+                "operator": site.get("operator"),
+                "site_address": site.get("site_address"),
+                "latitude": site.get("latitude"),
+                "longitude": site.get("longitude"),
+                "verification_status": site.get("verification_status"),
+                "source_refs": cell_refs.get(cell_id, [])[:10],
+            }
+        )
+    return {
+        "window_label": window_label,
+        "total_hits": total_hits,
+        "primary_tower": candidates[0] if candidates else None,
+        "top_towers": candidates,
+    }
+
+
+def build_suspect_profile(
+    datasets: dict[str, pl.DataFrame],
+    cell_sites: list[dict[str, Any]],
+    subscriber_id: str,
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+    gap_hours: float = 12.0,
+) -> dict[str, Any]:
+    """Build a 360-degree investigative summary with Night-Stay and Daytime base inference."""
+    clean_sub = subscriber_id.strip()
+    site_map = _site_coordinate_map(cell_sites)
+
+    cdr_count = 0
+    ipdr_count = 0
+    tower_count = 0
+    night_cdr_count = 0
+    seen_times: list[datetime] = []
+    imeis: set[str] = set()
+    imei_peers: dict[str, set[str]] = defaultdict(set)
+    imei_refs: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    night_cells: Counter[str] = Counter()
+    night_cell_refs: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    day_cells: Counter[str] = Counter()
+    day_cell_refs: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    contact_stats: dict[str, dict[str, Any]] = {}
+    ipdr_stats: dict[tuple[str, int | None, str], dict[str, Any]] = {}
+    unique_cells: set[str] = set()
+
+    def record_cell_hit(cell_id: str | None, event_time: datetime | None, ref: dict[str, Any]) -> None:
+        if not cell_id:
+            return
+        unique_cells.add(cell_id)
+        if event_time is None:
+            return
+        ist_hour = event_time.astimezone(_IST_TZ).hour
+        if ist_hour >= 22 or ist_hour < 6:
+            night_cells[cell_id] += 1
+            if len(night_cell_refs[cell_id]) < 20:
+                night_cell_refs[cell_id].append(ref)
+        elif 9 <= ist_hour < 18:
+            day_cells[cell_id] += 1
+            if len(day_cell_refs[cell_id]) < 20:
+                day_cell_refs[cell_id].append(ref)
+
+    for row in datasets["CDR"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        event_time = _parse_utc(row.get("start_time_utc"))
+        if not _in_time_range(event_time, start_utc, end_utc):
+            continue
+        a_party = _optional_str(row.get("a_party_norm"))
+        b_party = _optional_str(row.get("b_party_norm"))
+        imei = _optional_str(row.get("imei_norm"))
+        if imei and a_party:
+            imei_peers[imei].add(a_party)
+        if clean_sub not in (a_party, b_party):
+            continue
+        cdr_count += 1
+        ref = _source_ref(row)
+        if event_time is not None:
+            seen_times.append(event_time)
+            ist_hour = event_time.astimezone(_IST_TZ).hour
+            if ist_hour >= 22 or ist_hour < 6:
+                night_cdr_count += 1
+        if a_party == clean_sub:
+            if imei:
+                imeis.add(imei)
+                if len(imei_refs[imei]) < 10:
+                    imei_refs[imei].append(ref)
+            record_cell_hit(_optional_str(row.get("first_cell_id_norm")), event_time, ref)
+        other = b_party if a_party == clean_sub else a_party
+        if other:
+            entry = contact_stats.setdefault(
+                other,
+                {"contact": other, "call_count": 0, "total_duration_sec": 0, "source_refs": []},
+            )
+            entry["call_count"] += 1
+            dur = row.get("duration_sec")
+            if isinstance(dur, (int, float)) and dur >= 0:
+                entry["total_duration_sec"] += int(dur)
+            if len(entry["source_refs"]) < 10:
+                entry["source_refs"].append(ref)
+
+    for row in datasets["IPDR"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        event_time = _parse_utc(row.get("session_start_utc"))
+        if not _in_time_range(event_time, start_utc, end_utc):
+            continue
+        sub = _optional_str(row.get("subscriber_id_norm"))
+        imei = _optional_str(row.get("imei_norm"))
+        if imei and sub:
+            imei_peers[imei].add(sub)
+        if sub != clean_sub:
+            continue
+        ipdr_count += 1
+        ref = _source_ref(row)
+        if event_time is not None:
+            seen_times.append(event_time)
+        if imei:
+            imeis.add(imei)
+            if len(imei_refs[imei]) < 10:
+                imei_refs[imei].append(ref)
+        record_cell_hit(_optional_str(row.get("cell_id_norm")), event_time, ref)
+        dst_ip = _optional_str(row.get("dst_ip")) or "UNKNOWN"
+        dst_port = row.get("dst_port") if isinstance(row.get("dst_port"), int) else None
+        proto = _optional_str(row.get("protocol")) or "UNKNOWN"
+        ip_entry = ipdr_stats.setdefault(
+            (dst_ip, dst_port, proto),
+            {
+                "dst_ip": dst_ip,
+                "dst_port": dst_port,
+                "protocol": proto,
+                "session_count": 0,
+                "bytes_uplink": 0,
+                "bytes_downlink": 0,
+                "source_refs": [],
+            },
+        )
+        ip_entry["session_count"] += 1
+        if isinstance(row.get("bytes_uplink"), (int, float)) and row["bytes_uplink"] >= 0:
+            ip_entry["bytes_uplink"] += int(row["bytes_uplink"])
+        if isinstance(row.get("bytes_downlink"), (int, float)) and row["bytes_downlink"] >= 0:
+            ip_entry["bytes_downlink"] += int(row["bytes_downlink"])
+        if len(ip_entry["source_refs"]) < 10:
+            ip_entry["source_refs"].append(ref)
+
+    for row in datasets["TOWER"].iter_rows(named=True):
+        if "DUPLICATE_ROW" in _row_flags(row):
+            continue
+        event_time = _parse_utc(row.get("event_time_utc"))
+        if not _in_time_range(event_time, start_utc, end_utc):
+            continue
+        sub = _optional_str(row.get("subscriber_id_norm"))
+        imei = _optional_str(row.get("imei_norm"))
+        if imei and sub:
+            imei_peers[imei].add(sub)
+        if sub != clean_sub:
+            continue
+        tower_count += 1
+        ref = _source_ref(row)
+        if event_time is not None:
+            seen_times.append(event_time)
+        if imei:
+            imeis.add(imei)
+            if len(imei_refs[imei]) < 10:
+                imei_refs[imei].append(ref)
+        record_cell_hit(_optional_str(row.get("cell_id_norm")), event_time, ref)
+
+    insights = build_insights(
+        datasets,
+        subscriber_id=clean_sub,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        gap_hours=gap_hours,
+    )
+    top_contact_list = sorted(
+        contact_stats.values(),
+        key=lambda item: (-item["call_count"], -item["total_duration_sec"], item["contact"]),
+    )[:5]
+    top_ipdr_list = sorted(
+        ipdr_stats.values(),
+        key=lambda item: (-item["session_count"], -(item["bytes_uplink"] + item["bytes_downlink"]), item["dst_ip"]),
+    )[:5]
+    hardware_list = [
+        {
+            "imei": imei,
+            "shared_with_subscribers": sorted(peer for peer in imei_peers.get(imei, set()) if peer != clean_sub),
+            "source_refs": imei_refs.get(imei, []),
+        }
+        for imei in sorted(imeis)
+    ]
+
+    return {
+        "subscriber_id": clean_sub,
+        "summary": {
+            "cdr_count": cdr_count,
+            "ipdr_count": ipdr_count,
+            "tower_count": tower_count,
+            "unique_contacts": len(contact_stats),
+            "unique_cells": len(unique_cells),
+            "imei_count": len(hardware_list),
+            "night_cdr_share_pct": round((night_cdr_count / cdr_count) * 100.0, 1) if cdr_count else 0.0,
+            "first_seen_utc": min(seen_times).isoformat() if seen_times else None,
+            "last_seen_utc": max(seen_times).isoformat() if seen_times else None,
+        },
+        "night_base": _summarize_routine_base(night_cells, night_cell_refs, site_map, "22:00–06:00 IST"),
+        "day_base": _summarize_routine_base(day_cells, day_cell_refs, site_map, "09:00–18:00 IST"),
+        "imeis": hardware_list,
+        "top_contacts": top_contact_list,
+        "top_ipdr_destinations": top_ipdr_list,
+        "silent_periods": insights["silent_periods"][:5],
+        "short_duration_bursts": insights["short_duration_bursts"][:5],
+        "correlation_alerts": [],
+        "limitations": [
+            "Night-stay and daytime routine towers reflect statistical tower-hit frequency in IST windows, NOT confirmed home or office addresses.",
+            "All correlations and device associations are investigative leads requiring corroboration against source records.",
         ],
     }

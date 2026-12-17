@@ -180,3 +180,17 @@ class CommonDumpIdentifiersResponse(BaseModel):
     limitations: list[str]
 
 
+class SuspectProfileResponse(BaseModel):
+    subscriber_id: str
+    summary: dict[str, Any]
+    night_base: dict[str, Any]
+    day_base: dict[str, Any]
+    imeis: list[dict[str, Any]]
+    top_contacts: list[dict[str, Any]]
+    top_ipdr_destinations: list[dict[str, Any]]
+    silent_periods: list[dict[str, Any]]
+    short_duration_bursts: list[dict[str, Any]]
+    correlation_alerts: list[dict[str, Any]]
+    limitations: list[str]
+
+

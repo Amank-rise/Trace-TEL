@@ -919,6 +919,7 @@ async def test_totp_mfa_enrollment_login_and_disable(
 async def _create_upload_case_and_login(
     sec_client: AsyncClient,
     case_prefix: str,
+    role: str = "INVESTIGATOR",
 ) -> uuid.UUID:
     username = f"uploader_{uuid.uuid4().hex[:8]}"
     password = "UploadPass!2026"
@@ -930,7 +931,7 @@ async def _create_upload_case_and_login(
                 user_id=user_id,
                 username=username,
                 password_hash=hash_password(password),
-                role="INVESTIGATOR",
+                role=role,
                 is_active=True,
                 failed_attempts=0,
             )
@@ -1016,3 +1017,55 @@ async def test_upload_allows_unrecognized_headers_with_telecom_values(
     )
     assert response.status_code == 201, response.text
     assert response.json()["quality_summary"]["total_rows"] == 1
+
+
+@pytest.mark.asyncio
+async def test_suspect_profile_and_impossible_travel_endpoints(
+    sec_client: AsyncClient, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "VAULT_PATH", str(tmp_path / "vault"))
+    monkeypatch.setattr(settings, "DUCKDB_PATH", str(tmp_path / "analytical"))
+    monkeypatch.setattr(settings, "ENCRYPT_AT_REST", True)
+
+    case_id = await _create_upload_case_and_login(sec_client, "SUSPECT-360", role="SUPERVISOR")
+    sites_csv = (
+        b"cell_id_norm,latitude,longitude,operator,site_address,source_provenance,verification_status,verified_date\n"
+        b"CELL_DEL,28.6280,77.2190,Jio,Connaught Place Delhi,TSP_RECORD,VERIFIED,2026-12-01\n"
+        b"CELL_MUM,19.0760,72.8777,Airtel,Nariman Point Mumbai,TSP_RECORD,VERIFIED,2026-12-01\n"
+    )
+    sites_resp = await sec_client.post(
+        f"/api/v1/cases/{case_id}/cell-sites/import",
+        files={"file": ("sites.csv", sites_csv, "text/csv")},
+    )
+    assert sites_resp.status_code == 201, sites_resp.text
+
+    tower_csv = (
+        b"subscriber_id,cell_id,event_time\n"
+        b"+919876543210,CELL_DEL,2026-12-14T18:00:00Z\n"
+        b"+919876543210,CELL_MUM,2026-12-14T18:20:00Z\n"
+        b"+919876543210,CELL_DEL,2026-12-15T06:00:00Z\n"
+    )
+    upload_resp = await sec_client.post(
+        f"/api/v1/cases/{case_id}/evidence/upload",
+        data={"dataset_type": "TOWER"},
+        files={"file": ("tower.csv", tower_csv, "text/csv")},
+    )
+    assert upload_resp.status_code == 201, upload_resp.text
+
+    corr_resp = await sec_client.post(
+        f"/api/v1/cases/{case_id}/analytics/correlations/run",
+        json={"window_seconds": 60},
+    )
+    assert corr_resp.status_code == 200, corr_resp.text
+    assert corr_resp.json()["inserted_count"] >= 1
+
+    profile_resp = await sec_client.get(
+        f"/api/v1/cases/{case_id}/analytics/suspect-profile",
+        params={"subscriber_id": "+919876543210"},
+    )
+    assert profile_resp.status_code == 200, profile_resp.text
+    body = profile_resp.json()
+    assert body["summary"]["tower_count"] == 3
+    assert body["night_base"]["total_hits"] == 2
+    assert body["day_base"]["primary_tower"]["cell_id"] == "CELL_DEL"
+    assert any(alert["rule_code"] == "IMPOSSIBLE_TRAVEL" for alert in body["correlation_alerts"])

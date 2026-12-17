@@ -7,7 +7,7 @@ from typing import Any, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analytics.service import (
@@ -16,6 +16,7 @@ from app.analytics.service import (
     build_insights,
     build_imei_tracker,
     build_link_graph,
+    build_suspect_profile,
     build_timeline,
     build_trajectory,
     compare_subscribers,
@@ -52,6 +53,7 @@ from app.schemas.analytics import (
     InsightsResponse,
     ImeiTrackerResponse,
     LinkGraphResponse,
+    SuspectProfileResponse,
     TimelineResponse,
     TopEntitiesResponse,
     TopContactsResponse,
@@ -341,18 +343,27 @@ async def list_correlation_findings(
     case_id: uuid.UUID,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
+    rule_code: str | None = Query(default=None, min_length=1, max_length=50),
+    analyst_status: str | None = Query(
+        default=None,
+        pattern="^(UNVERIFIED|RELEVANT|REQUIRES_VERIFICATION|NOT_RELEVANT)$",
+    ),
     current_user: User = Depends(get_current_user),
     _case_access: User = Depends(require_case_access),
     db: AsyncSession = Depends(get_db),
 ) -> CorrelationFindingsPage:
-    filters = CorrelationFinding.case_id == case_id
+    conditions = [CorrelationFinding.case_id == case_id]
+    if rule_code:
+        conditions.append(CorrelationFinding.rule_code == rule_code)
+    if analyst_status:
+        conditions.append(CorrelationFinding.analyst_status == analyst_status)
     total_result = await db.execute(
-        select(func.count()).select_from(CorrelationFinding).where(filters)
+        select(func.count()).select_from(CorrelationFinding).where(*conditions)
     )
     total = int(total_result.scalar_one())
     result = await db.execute(
         select(CorrelationFinding)
-        .where(filters)
+        .where(*conditions)
         .order_by(
             CorrelationFinding.analyst_status,
             CorrelationFinding.rule_code,
@@ -383,6 +394,36 @@ async def list_correlation_findings(
     )
 
 
+async def _load_case_cell_sites(
+    db: AsyncSession,
+    case_id: uuid.UUID,
+) -> list[dict[str, Any]]:
+    site_rows = await db.execute(
+        select(CellSiteReference)
+        .join(
+            EvidenceFile,
+            CellSiteReference.source_evidence_file_id == EvidenceFile.file_id,
+        )
+        .where(EvidenceFile.case_id == case_id)
+        .order_by(CellSiteReference.cell_id_norm)
+    )
+    return [
+        {
+            "cell_id_norm": site.cell_id_norm,
+            "latitude": site.latitude,
+            "longitude": site.longitude,
+            "azimuth_deg": site.azimuth_deg,
+            "beamwidth_deg": site.beamwidth_deg,
+            "estimated_range_m": site.estimated_range_m,
+            "operator": site.operator,
+            "site_address": site.site_address,
+            "verification_status": site.verification_status,
+            "source_provenance": site.source_provenance,
+        }
+        for site in site_rows.scalars().all()
+    ]
+
+
 @router.post("/correlations/run", response_model=CorrelationRunResponse)
 async def run_case_correlations(
     case_id: uuid.UUID,
@@ -400,6 +441,7 @@ async def run_case_correlations(
 
     start_utc, end_utc = _validate_time_range(body.start_utc, body.end_utc)
     datasets = await load_case_datasets(db, case_id)
+    cell_sites = await _load_case_cell_sites(db, case_id)
     try:
         candidates, run_stats = await job_slot.run_sync(
             generate_candidate_findings,
@@ -407,6 +449,7 @@ async def run_case_correlations(
             window_seconds=body.window_seconds,
             start_utc=start_utc,
             end_utc=end_utc,
+            cell_sites=cell_sites,
         )
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
@@ -660,30 +703,7 @@ async def get_case_trajectory(
 ) -> TrajectoryResponse:
     start_utc, end_utc = _validate_time_range(start_utc, end_utc)
     datasets = await load_case_datasets(db, case_id)
-    site_rows = await db.execute(
-        select(CellSiteReference)
-        .join(
-            EvidenceFile,
-            CellSiteReference.source_evidence_file_id == EvidenceFile.file_id,
-        )
-        .where(EvidenceFile.case_id == case_id)
-        .order_by(CellSiteReference.cell_id_norm)
-    )
-    cell_sites = [
-        {
-            "cell_id_norm": site.cell_id_norm,
-            "latitude": site.latitude,
-            "longitude": site.longitude,
-            "azimuth_deg": site.azimuth_deg,
-            "beamwidth_deg": site.beamwidth_deg,
-            "estimated_range_m": site.estimated_range_m,
-            "operator": site.operator,
-            "site_address": site.site_address,
-            "verification_status": site.verification_status,
-            "source_provenance": site.source_provenance,
-        }
-        for site in site_rows.scalars().all()
-    ]
+    cell_sites = await _load_case_cell_sites(db, case_id)
     result = build_trajectory(
         datasets,
         cell_sites=cell_sites,
@@ -792,6 +812,79 @@ async def get_common_tower_dump_identifiers(
     return await _finalize_analytics_response(
         CommonDumpIdentifiersResponse,
         CommonDumpIdentifiersResponse(**result),
+        db,
+        current_user,
+        case_id,
+    )
+
+
+@router.get("/suspect-profile", response_model=SuspectProfileResponse)
+async def get_case_suspect_profile(
+    case_id: uuid.UUID,
+    subscriber_id: str = Query(..., min_length=1, max_length=50),
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+    gap_hours: float = Query(default=12.0, ge=1.0, le=168.0),
+    current_user: User = Depends(get_current_user),
+    _case_access: User = Depends(require_case_access),
+    db: AsyncSession = Depends(get_db),
+) -> SuspectProfileResponse:
+    """Return a 360-degree subscriber dossier with Night-Stay and Daytime base inference."""
+    start_utc, end_utc = _validate_time_range(start_utc, end_utc)
+    datasets = await load_case_datasets(db, case_id)
+    cell_sites = await _load_case_cell_sites(db, case_id)
+    result = build_suspect_profile(
+        datasets,
+        cell_sites=cell_sites,
+        subscriber_id=subscriber_id,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        gap_hours=gap_hours,
+    )
+    clean_sub = result["subscriber_id"]
+    findings_result = await db.execute(
+        select(CorrelationFinding)
+        .where(
+            CorrelationFinding.case_id == case_id,
+            or_(
+                CorrelationFinding.primary_entity == clean_sub,
+                CorrelationFinding.secondary_entity.contains(clean_sub),
+            ),
+        )
+        .order_by(
+            CorrelationFinding.rule_code,
+            CorrelationFinding.primary_entity,
+            CorrelationFinding.finding_id,
+        )
+        .limit(15)
+    )
+    result["correlation_alerts"] = [
+        {
+            "finding_id": str(item.finding_id),
+            "rule_code": item.rule_code,
+            "rule_description": item.rule_description,
+            "primary_entity": item.primary_entity,
+            "secondary_entity": item.secondary_entity,
+            "time_delta_sec": item.time_delta_sec,
+            "analyst_status": item.analyst_status,
+            "confidence_note": item.confidence_note,
+        }
+        for item in findings_result.scalars().all()
+    ]
+    await _audit_analytics_read(
+        db,
+        current_user,
+        case_id,
+        "ANALYTICS_SUSPECT_PROFILE_VIEW",
+        {
+            "cdr_count": result["summary"]["cdr_count"],
+            "tower_count": result["summary"]["tower_count"],
+            "alert_count": len(result["correlation_alerts"]),
+        },
+    )
+    return await _finalize_analytics_response(
+        SuspectProfileResponse,
+        SuspectProfileResponse(**result),
         db,
         current_user,
         case_id,
